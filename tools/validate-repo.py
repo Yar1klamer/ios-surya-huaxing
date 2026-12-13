@@ -12,7 +12,8 @@ Checks:
   3. Shell script syntax:
      - All tools/*.sh, shim/*.sh, and xnu/patches/*.sh pass bash -n check.
 """
-import argparse, glob, os, py_compile, re, subprocess, sys
+import argparse, glob, os, py_compile, re, shutil, subprocess, sys
+from pathlib import Path
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -95,11 +96,25 @@ def validate_python_scripts(verbose=False):
             print(f"    - {err}")
         return False
 
-    print(green(f"[✓] Validated {len(py_files)} Python tools (syntax OK)"))
+    print(green(f"[OK] Validated {len(py_files)} Python tools (syntax OK)"))
     return True
 
 
+def bash_path():
+    # Windows' System32/bash.exe starts WSL and cannot open Windows paths.
+    git = shutil.which('git')
+    if os.name == 'nt' and git:
+        git_bash = Path(git).parent.parent / 'bin' / 'bash.exe'
+        if git_bash.is_file():
+            return str(git_bash)
+    return shutil.which('bash')
+
+
 def validate_shell_scripts(verbose=False):
+    bash = bash_path()
+    if not bash:
+        print(red("[-] Bash is required to validate shell scripts"))
+        return False
     sh_files = sorted(
         glob.glob(os.path.join(REPO_ROOT, 'tools/*.sh')) +
         glob.glob(os.path.join(REPO_ROOT, 'shim/*.sh')) +
@@ -109,7 +124,8 @@ def validate_shell_scripts(verbose=False):
 
     for path in sh_files:
         rel = os.path.relpath(path, REPO_ROOT)
-        res = subprocess.run(['bash', '-n', path], capture_output=True, text=True)
+        res = subprocess.run([bash, '-n', Path(rel).as_posix()], cwd=REPO_ROOT,
+                             capture_output=True, text=True, errors='replace')
         if res.returncode != 0:
             errors.append(f"{rel}: {res.stderr.strip()}")
         elif verbose:
@@ -121,7 +137,7 @@ def validate_shell_scripts(verbose=False):
             print(f"    - {err}")
         return False
 
-    print(green(f"[✓] Validated {len(sh_files)} Shell scripts (syntax OK)"))
+    print(green(f"[OK] Validated {len(sh_files)} Shell scripts (syntax OK)"))
     return True
 
 

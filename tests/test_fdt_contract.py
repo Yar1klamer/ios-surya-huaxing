@@ -32,14 +32,17 @@ def tree(*, bank=(0x100000000, 0xfcc00000), fixed=None, header_reserve=None, cel
     return header + reserve + data + strings
 
 
-@unittest.skipIf(os.name == 'nt' or not shutil.which('cc'), 'run C helper checks on Linux/WSL with cc')
+CC = shutil.which('cc') or shutil.which('gcc') or shutil.which('clang')
+
+
+@unittest.skipUnless(CC, 'host C compiler required')
 class FdtContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory()
         lib = Path(cls.temp.name) / 'fdt.so'
         source = Path(__file__).resolve().parents[1] / 'shim/fdt.c'
-        subprocess.run(['cc', '-shared', '-fPIC', '-O2', '-Wall', '-Wextra',
+        subprocess.run([CC, '-shared', '-fPIC', '-O2', '-Wall', '-Wextra',
                         str(source), '-o', str(lib)], check=True)
         cls.lib = ctypes.CDLL(str(lib))
         cls.lib.fdt_check_ram.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64]
@@ -47,6 +50,10 @@ class FdtContractTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        if os.name == 'nt':
+            # Windows keeps a loaded DLL locked until it is unloaded.
+            import _ctypes
+            _ctypes.FreeLibrary(cls.lib._handle)
         cls.temp.cleanup()
 
     def check(self, blob, start=0x100000000, size=0x20000000):

@@ -25,7 +25,7 @@ static int streq(const char *a, const char *b)
 
 static uintptr_t align4(uintptr_t a)
 {
-	return (a + 3) & ~3UL;
+	return (a + 3) & ~(uintptr_t)3;
 }
 
 static uintptr_t skip_str(uintptr_t p)
