@@ -1,0 +1,49 @@
+diff --git a/bsd/dev/surya_gpu_core.c b/bsd/dev/surya_gpu_core.c
+index cc739a8..e8ece2b 100644
+--- a/bsd/dev/surya_gpu_core.c
++++ b/bsd/dev/surya_gpu_core.c
+@@ -170,6 +170,11 @@ stage1(vm_offset_t gpu, struct surya_gpu_core_report *r)
+ 
+ #define CP_ME_INIT_OPCODE 0x48u
+ 
++/* Same CB_FSR bits as ArmSmmu4KProgram and Xiaomi's arm-smmu-regs.h.
++ * The recorded SURYA baseline 0x400 is outside FSR_FAULT. Preserve raw
++ * values for the report. 0x40000402 is still a stalled translation fault. */
++#define G3_CB_FSR_FAULT UINT32_C(0xc00001fe)
++
+ static uint32_t
+ pm4_parity(uint32_t v)
+ {
+@@ -377,7 +382,7 @@ stage2(vm_offset_t gpu, const struct surya_unixnu_smmu_report *u, struct surya_g
+ 	r->pre_cp_int = core_rd(gpu, CP_INTERRUPT_STATUS);
+ 	r->pre_hw_fault = core_rd(gpu, CP_HW_FAULT);
+ 	r->pre_int0 = core_rd(gpu, RBBM_INT_0_STATUS);
+-	if (r->fsr_start || r->pre_cp_int || r->pre_hw_fault ||
++	if ((r->fsr_start & G3_CB_FSR_FAULT) || r->pre_cp_int || r->pre_hw_fault ||
+ 	    core_rd(gpu, CP_RB_BASE) != (uint32_t)(G3_IOVA + G3_RING_OFF) ||
+ 	    core_rd(gpu, CP_RB_BASE + 4) != (uint32_t)((G3_IOVA + G3_RING_OFF) >> 32) ||
+ 	    core_rd(gpu, CP_SQE_INSTR_BASE) != (uint32_t)G3_IOVA ||
+@@ -396,7 +401,7 @@ stage2(vm_offset_t gpu, const struct surya_unixnu_smmu_report *u, struct surya_g
+ 		for (unsigned i = 0; i < 2000; i++) {
+ 			delay(100);
+ 			r->rptr = core_rd(gpu, CP_RB_RPTR);
+-			if (smmu_r(smmu, u->cb_offset + 0x58) || smmu_r(smmu, 0x48) ||
++			if ((smmu_r(smmu, u->cb_offset + 0x58) & G3_CB_FSR_FAULT) || smmu_r(smmu, 0x48) ||
+ 			    core_rd(gpu, CP_HW_FAULT) || core_rd(gpu, CP_INTERRUPT_STATUS)) break;
+ 			if (r->rptr == end && core_rd(gpu, CP_RB_WPTR) == end) {
+ 				retired = true;
+@@ -472,11 +477,12 @@ surya_gpu_core_run(vm_offset_t gpu, unsigned stage, const struct surya_unixnu_sm
+ 	}
+ 	if (stage >= 2) {
+ 		stage2(gpu, u, r);
+-		if (!r->s2_stop && (r->hw_fault || r->cp_int || r->cb_fsr || r->gfsr_end || r->catch_hits ||
++		if (!r->s2_stop && (r->hw_fault || r->cp_int || (r->cb_fsr & G3_CB_FSR_FAULT) ||
++		    r->gfsr_end || r->catch_hits ||
+ 		    r->rptr != r->wptr || !r->wptr)) r->s2_stop = 13;
+ 		if (!r->s2_stop) r->done = stage;
+ 		printf("SURYA CORE: completion=%u stop=%d faults=%#x/%#x/%#x/%#x\n",
+-		    r->done, r->s2_stop, r->hw_fault, r->cp_int, r->cb_fsr, r->gfsr_end);
++		    r->done, r->s2_stop, r->hw_fault, r->cp_int, r->cb_fsr & G3_CB_FSR_FAULT, r->gfsr_end);
+ 	}
+ 	r->status_after = core_rd(gpu, 0x840);
+ 	printf("SURYA CORE: stage %u done; RBBM_STATUS=%#x\n", r->done, r->status_after);
