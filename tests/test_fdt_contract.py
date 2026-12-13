@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 
-def tree(*, bank=(0x100000000, 0xfcc00000), fixed=None, header_reserve=None, cells=2):
+def tree(*, bank=(0x100000000, 0xfcc00000), fixed=None, header_reserve=None, cells=2, console=False):
     strings = bytearray()
     def prop(name, value):
         off = len(strings)
@@ -22,6 +22,13 @@ def tree(*, bank=(0x100000000, 0xfcc00000), fixed=None, header_reserve=None, cel
     if fixed:
         reserved = node('reserved-memory', prop('#address-cells', u32(2)) +
                         prop('#size-cells', u32(2)) + node('test', prop('reg', struct.pack('>QQ', *fixed))))
+    if console:
+        layout = (prop('compatible', b'ramoops\0') +
+                  prop('reg', struct.pack('>QQ', 0x9d800000, 0x400000)) +
+                  prop('record-size', u32(0x80000)) + prop('console-size', u32(0x100000)) +
+                  prop('pmsg-size', u32(0x200000)))
+        reserved = node('reserved-memory', prop('#address-cells', u32(2)) +
+                        prop('#size-cells', u32(2)) + node('ramoops@9d800000', layout))
     body = (prop('#address-cells', u32(cells)) + prop('#size-cells', u32(2)) +
             node('memory@100000000', prop('reg', struct.pack('>QQ', *bank))) + reserved)
     data = node('', body) + u32(9)
@@ -47,6 +54,7 @@ class FdtContractTests(unittest.TestCase):
         cls.lib = ctypes.CDLL(str(lib))
         cls.lib.fdt_check_ram.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64]
         cls.lib.fdt_check_ram.restype = ctypes.c_int
+        cls.lib.fdt_check_surya_console.argtypes = [ctypes.c_void_p]
 
     @classmethod
     def tearDownClass(cls):
@@ -62,6 +70,16 @@ class FdtContractTests(unittest.TestCase):
 
     def test_realistic_upper_bank(self):
         self.assertEqual(self.check(tree(fixed=(0x9c000000, 0x1700000))), 1)
+
+    def test_smp_probe_needs_exact_console_region(self):
+        blob = tree(console=True)
+        validate = self.lib.fdt_check_surya_console
+        self.assertEqual(validate(blob), 1)
+        for bad in (tree(), tree(console=True, bank=(0, 0)),
+                    blob.replace(b'ramoops@9d800000', b'ramoops@9d900000'),
+                    blob.replace(struct.pack('>Q', 0x9d800000), struct.pack('>Q', 0x9d900000)),
+                    blob.replace(b'console-size', b'unknown-size')):
+            self.assertNotEqual(validate(bad), 1)
 
     def test_zero_placeholder_memory_cannot_approve_ram(self):
         self.assertEqual(self.check(tree(bank=(0, 0))), 0)

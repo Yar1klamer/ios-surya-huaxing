@@ -10,7 +10,12 @@
 #include "console.h"
 #include "mmu.h"
 #include "loader.h"
+#include "fdt.h"
 #include "ufs.h"
+
+#ifndef SURYA_BRINGUP
+#define SURYA_BRINGUP 0
+#endif
 
 #define IMEM_RESTART_REASON	0x146aa65cUL	/* qcom,msm-imem restart_reason@65c */
 #define RESTART_BOOTLOADER	0x77665500U
@@ -104,7 +109,7 @@ static void delay_ms(unsigned ms)
 static void __attribute__((noreturn)) reset(unsigned after_s)
 {
 	con_skip();
-	con_str("RESET", after_s > 20 ? "in 40s" : "in 20s");
+	con_hex("RESET seconds", after_s);
 	delay_ms(after_s * 1000);
 	wr32(IMEM_RESTART_REASON, RESTART_BOOTLOADER);
 	__asm__ volatile("dsb sy" ::: "memory");
@@ -168,7 +173,7 @@ static uintptr_t find_gicr(void);
 void secondary_main(uint64_t idx)
 {
 	sec_mpidr[idx] = rsr("mpidr_el1") | (1ULL << 63);
-	if (idx == 1) {
+	if (idx == 1 && !SURYA_BRINGUP) {
 		uintptr_t r = find_gicr();
 		if (r) {
 			sec_probe[0] = rd32(r + GICR_IGROUPR0);
@@ -187,10 +192,11 @@ static void __attribute__((unused)) test_smp(void)
 {
 	stage = "smp";
 	uint64_t self = rsr("mpidr_el1") & 0xffffff;
-	int64_t ret[NR_CPUS];
+	int64_t ret[NR_CPUS] = {0};
 
 	for (int i = 1; i < NR_CPUS; i++)
-		ret[i] = smc(PSCI_CPU_ON, (uint64_t)i << 8, (uintptr_t)secondary_entry, i);
+		if (((uint64_t)i << 8) != self)
+			ret[i] = smc(PSCI_CPU_ON, (uint64_t)i << 8, (uintptr_t)secondary_entry, i);
 	delay_ms(500);
 	for (int i = 1; i < NR_CPUS; i++) {
 		char label[] = "CPU0";
@@ -202,6 +208,41 @@ static void __attribute__((unused)) test_smp(void)
 				 (uint32_t)sec_mpidr[i] | (sec_mpidr[i] ? 0 : 0xdead0000));
 	}
 }
+
+#if SURYA_BRINGUP && SURYA_SMP_TEST
+/* Standalone image. No XNU, UFS or clock changes. Append a single line only
+ * to an existing, non-wrapping Linux console ring on the measured layout.
+ * The recovery kernel can collect it from pstore after a warm reset. */
+static void surya_smp_report(uint64_t dtb)
+{
+	if (fdt_check_surya_console(dtb) != 1 || (rsr("mpidr_el1") & 0xffffff) != 0)
+		reset(28);
+	test_smp();
+	unsigned mask = 1;
+	for (unsigned i = 1; i < NR_CPUS; ++i) {
+		uint64_t v = sec_mpidr[i];
+		if ((v >> 63) && (v & 0xffffff) == ((uint64_t)i << 8))
+			mask |= 1u << i;
+	}
+	con_hex("SURYA PSCI MPIDR mask", mask);
+	char line[] = "\nSURYA PSCI MPIDR mask=0x00\n";
+	const char *hex = "0123456789abcdef";
+	line[sizeof(line) - 4] = hex[mask >> 4];
+	line[sizeof(line) - 3] = hex[mask & 15];
+	uintptr_t base = 0x9d900000u;
+	uint32_t n = rd32(base + 4);
+	if (rd32(base) == 0x43474244u && n == rd32(base + 8) &&
+	    n <= 0x100000u - 12u - sizeof(line)) {
+		for (unsigned i = 0; i < sizeof(line) - 1; ++i)
+			wr8(base + 12 + n + i, line[i]);
+		__asm__ volatile("dsb sy" ::: "memory");
+		wr32(base + 4, n + sizeof(line) - 1);
+		wr32(base + 8, n + sizeof(line) - 1);
+		__asm__ volatile("dsb sy" ::: "memory");
+	}
+	reset(mask == 0xff ? 6 : 18);
+}
+#endif
 
 /* ---- GIC + timer ---- */
 
@@ -377,6 +418,9 @@ void shim_main(uint64_t dtb)
 	/* An xnu payload in the ramdisk means: boot it (MMU stays off). */
 	stage = "loader";
 	con_clear(RED);
+#if SURYA_BRINGUP && SURYA_SMP_TEST
+	surya_smp_report(dtb);
+#endif
 #if SURYA_BRINGUP
 	con_str("SHIM", "surya: XNU RAM-disk bring-up");
 #else

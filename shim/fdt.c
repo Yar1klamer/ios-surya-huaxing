@@ -102,7 +102,7 @@ static int bounded_string(uintptr_t p, uintptr_t end)
 	return 0;
 }
 
-int fdt_check_ram(uintptr_t fdt, uint64_t start, uint64_t size)
+static int inspect_ram(uintptr_t fdt, uint64_t start, uint64_t size, int check_console)
 {
 	if (!fdt || !size || size > UINT64_MAX - start || be32(fdt) != FDT_MAGIC)
 		return -1;
@@ -130,6 +130,7 @@ int fdt_check_ram(uintptr_t fdt, uint64_t start, uint64_t size)
 	    strings = fdt + strings_off, strings_end = strings + strings_size;
 	unsigned depth = 0, address_cells = 2, size_cells = 1;
 	int memory = 0, reserved = 0, covered = 0;
+	unsigned ramoops = 0, fields = 0, matches = 0;
 	while (p + 4 <= end) {
 		uint32_t tok = be32(p);
 		p += 4;
@@ -143,12 +144,20 @@ int fdt_check_ram(uintptr_t fdt, uint64_t start, uint64_t size)
 				     name[3] == 'o' && name[4] == 'r' && name[5] == 'y' && name[6] == '@');
 				reserved = streq(name, "reserved-memory");
 			}
+			if (depth == 3 && reserved) {
+				ramoops = streq(name, "ramoops@9d800000");
+				fields = 0;
+			}
 			p = align4(skip_str(p));
 		} else if (tok == FDT_END_NODE) {
 			if (!depth)
 				return -1;
 			if (depth == 2)
 				memory = reserved = 0;
+			if (depth == 3 && ramoops) {
+				if (fields == 31) matches++;
+				ramoops = 0;
+			}
 			depth--;
 		} else if (tok == FDT_PROP) {
 			if (p + 8 > end)
@@ -159,6 +168,18 @@ int fdt_check_ram(uintptr_t fdt, uint64_t start, uint64_t size)
 			    !bounded_string(strings + no, strings_end))
 				return -1;
 			const char *name = (const char *)(strings + no);
+			if (check_console && depth == 3 && ramoops) {
+				unsigned bit = 0;
+				if (streq(name, "compatible") && len == 8 && bounded_string(p, p + len) &&
+				    streq((const char *)p, "ramoops")) bit = 1;
+				if (streq(name, "reg") && len == 16 && be64(p) == 0x9d800000 && be64(p+8) == 0x400000) bit = 2;
+				if (streq(name, "record-size") && len == 4 && be32(p) == 0x80000) bit = 4;
+				if (streq(name, "console-size") && len == 4 && be32(p) == 0x100000) bit = 8;
+				if (streq(name, "pmsg-size") && len == 4 && be32(p) == 0x200000) bit = 16;
+				if (streq(name, "ecc-size") || streq(name, "ftrace-size") ||
+				    streq(name, "status") || (fields & bit)) return -1;
+				fields |= bit;
+			}
 			if (streq(name, "#address-cells") || streq(name, "#size-cells")) {
 				if (depth == 1 || (depth == 2 && reserved)) {
 					if (len != 4 || be32(p) != 2)
@@ -182,10 +203,20 @@ int fdt_check_ram(uintptr_t fdt, uint64_t start, uint64_t size)
 			}
 			p = align4(p + len);
 		} else if (tok == FDT_END) {
-			return depth == 0 ? covered : -1;
+			return depth == 0 ? (covered && (!check_console || matches == 1)) : -1;
 		} else if (tok != FDT_NOP) {
 			return -1;
 		}
 	}
 	return -1;
+}
+
+int fdt_check_ram(uintptr_t fdt, uint64_t start, uint64_t size)
+{
+	return inspect_ram(fdt, start, size, 0);
+}
+
+int fdt_check_surya_console(uintptr_t fdt)
+{
+	return inspect_ram(fdt, 0x100000000ull, 0xfc000000ull, 1);
 }

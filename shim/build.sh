@@ -10,6 +10,10 @@ case "$BOARD" in
 esac
 OUT=out
 [ "$BOARD" != surya ] || OUT=out/surya
+if [ "$BOARD" = surya ] && [ "${1:-}" = "--smp-probe" ]; then
+    BOARD_FLAGS="$BOARD_FLAGS -DSURYA_SMP_TEST=1"
+    OUT=out/smp-test
+fi
 CC=aarch64-linux-gnu-gcc
 OBJCOPY=aarch64-linux-gnu-objcopy
 CFLAGS="-O2 -ffreestanding -nostdlib -fno-pic -mgeneral-regs-only -mstrict-align -fno-stack-protector -Wall -Wextra $BOARD_FLAGS"
@@ -34,7 +38,16 @@ if [ "${1:-}" = "--raw" ]; then
 fi
 # Ramdisk: an xnu payload (tools/mkpayload.py) if given as $1, else an empty
 # newc cpio (ABL dislikes a zero-size ramdisk on some builds) -> diagnostics.
-if [ -n "${1:-}" ]; then
+if [ "$OUT" = out/smp-test ]; then
+    # This profile exits before the storage path. Some ABL builds still
+    # require a non-empty initrd. Keep it separate from XNU payload builds.
+    python3 - "$OUT/ramdisk.bin" <<'PY'
+import gzip, pathlib, sys
+fields = (0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 11, 0)
+trailer = ('070701' + ''.join('%08x' % n for n in fields)).encode() + b'TRAILER!!!\0'
+pathlib.Path(sys.argv[1]).write_bytes(gzip.compress(trailer.ljust(512, b'\0'), mtime=0))
+PY
+elif [ -n "${1:-}" ]; then
 	if [ "$BOARD" = surya ]; then
 		python3 ../tools/check-surya-payload.py "$1"
 	fi
