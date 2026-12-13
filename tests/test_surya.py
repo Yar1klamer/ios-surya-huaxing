@@ -190,6 +190,26 @@ class SuryaTests(unittest.TestCase):
     def test_valid_ramdisk_payload(self):
         self.assertEqual(surya.validate_payload(payload())['board'], 'surya')
 
+    def test_cpu_bench_never_selects_writable_storage(self):
+        blob = payload()
+        cmd = surya.CPU_BENCH_CMDLINE.encode()
+        blob[mkpayload.CMDLINE:mkpayload.SEG_TABLE] = cmd.ljust(mkpayload.BOOT_LINE_LENGTH, b'\0')
+        self.assertEqual(surya.validate_payload(blob)['stage'], 'ramdisk')
+        for arg in (b'ufsrw', b'rootrw', b'sweetlog'):
+            with self.subTest(arg=arg), self.assertRaises(ValueError):
+                surya.validate_payload(blob.replace(arg + b'=0', arg + b'=1'))
+        with self.assertRaises(ValueError):
+            surya.validate_payload(blob.replace(b'sweetusb=3', b'sweetusb=2'))
+
+    def test_osm_gui_excludes_bench_reset_and_serial(self):
+        blob = payload(apple=True)
+        cmd = surya.APPLE_OSM_CMDLINE.encode()
+        blob[mkpayload.CMDLINE:mkpayload.SEG_TABLE] = cmd.ljust(mkpayload.BOOT_LINE_LENGTH, b'\0')
+        self.assertEqual(surya.validate_payload(blob)['stage'], 'apple-root')
+        self.assertNotIn(b'suryabench', cmd)
+        with self.assertRaises(ValueError):
+            surya.validate_payload(blob.replace(b'sweetusb=0', b'sweetusb=3'))
+
     def test_truncated_header_and_segment_table(self):
         b = payload()
         for length in (0, 8, mkpayload.SEG_TABLE - 1, mkpayload.SEG_TABLE + 32):

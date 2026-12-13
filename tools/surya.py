@@ -17,6 +17,7 @@ import mkadt
 CMDLINE = ('debug=0xc serial=3 cpus=1 keepsyms=1 -enable_kprintf_spam '
            '-noprogress rd=md0 sweettouch=0 sweetkeys=0 sweetusb=0 '
            'sweetbattery=0 sweetlog=0 ufsrw=0 rootrw=0')
+CPU_BENCH_CMDLINE = CMDLINE.replace('sweetusb=0', 'sweetusb=3') + ' suryabench=1 suryaosm=2'
 APPLE_CMDLINE = ('debug=0xc serial=3 cpus=1 keepsyms=1 -enable_kprintf_spam '
                  '-noprogress rd=ufsroot0 ufsroot=userdata unentitled_ios_sim_launch=1 '
                  'ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 '
@@ -29,6 +30,7 @@ APPLE_GUI_CMDLINE = ('debug=0xc serial=3 cpus=1 keepsyms=1 -noprogress '
                      'ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 '
                      'launchd_unsecure_cache=1 wdt=-1 sweetfb_noconsole=1 sweetfb_hz=30 '
                      'sweettouch=1 sweetkeys=1 sweetusb=0 sweetbattery=0 sweetlog=0')
+APPLE_OSM_CMDLINE = APPLE_GUI_CMDLINE + ' suryaosm=2'
 # Visible touch bring-up without daemon stderr flooding or console muting.
 APPLE_TOUCH_CMDLINE = (APPLE_GUI_CMDLINE.replace('sweetfb_noconsole=1', 'sweetfb_noconsole=0') +
                        ' suryatouchreport=1')
@@ -72,6 +74,8 @@ def validate_memory(base, size):
 
 def with_cpus(cmdline, cpus):
     """Return cmdline with its cpus=N argument set (kernel patches 0065/0078 accept 1..8)."""
+    if not 1 <= cpus <= 8:
+        raise ValueError('cpus must be 1..8')
     return re.sub(r'\bcpus=\d+', f'cpus={cpus}', cmdline, count=1)
 
 
@@ -179,13 +183,21 @@ def validate_payload(blob):
     # Validate the same contract used by ADT generation, including address limits.
     validate_memory(base, size)
     cmd = blob[0x48:mkpayload.SEG_TABLE].split(b'\0', 1)[0].decode('ascii')
-    allowed_cmdlines = (APPLE_CMDLINE, APPLE_DIAGNOSTIC_CMDLINE, APPLE_GUI_CMDLINE, APPLE_TOUCH_CMDLINE, APPLE_GPU_PT_CMDLINE, APPLE_GPU_ZAP_CMDLINE) + APPLE_GPU_CORE_CMDLINES if apple_root else (CMDLINE,)
+    if apple_root:
+        allowed_cmdlines = (APPLE_CMDLINE, APPLE_DIAGNOSTIC_CMDLINE, APPLE_GUI_CMDLINE,
+                            APPLE_OSM_CMDLINE, APPLE_TOUCH_CMDLINE, APPLE_GPU_PT_CMDLINE,
+                            APPLE_GPU_ZAP_CMDLINE) + APPLE_GPU_CORE_CMDLINES
+    else:
+        allowed_cmdlines = (CMDLINE, CPU_BENCH_CMDLINE)
     # Only the cpus=N value may differ, and it must match the ADT's CPU nodes.
     m_cpus = re.search(r'\bcpus=(\d+)', cmd)
     if m_cpus is None or with_cpus(cmd, 1) not in allowed_cmdlines:
         raise ValueError('command line does not match the SURYA boot profile')
-    if int(m_cpus.group(1)) != len(child(root, 'cpus').children):
+    cpu_count = int(m_cpus.group(1))
+    if not 1 <= cpu_count <= 8 or cpu_count != len(child(root, 'cpus').children):
         raise ValueError('cpus= boot argument does not match the ADT CPU nodes')
+    if 'suryabench=1' in cmd and ufs_nodes:
+        raise ValueError('the RAM diagnostic requires a tree without storage')
     touch_chosen = child(root, 'chosen')
     firmware = touch_chosen.prop('surya-touch-firmware')
     if firmware is not None:

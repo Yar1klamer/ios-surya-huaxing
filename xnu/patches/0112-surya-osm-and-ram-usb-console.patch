@@ -1,0 +1,366 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index ab78a8d..133537b 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -117,6 +117,7 @@ bsd/dev/surya_unixnu_smmu.c		standard
+ bsd/dev/surya_tz.c			standard
+ bsd/dev/surya_zap.c			standard
+ bsd/dev/surya_gpu_core.c		standard
++bsd/dev/surya_osm.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+diff --git a/bsd/dev/surya_osm.c b/bsd/dev/surya_osm.c
+new file mode 100644
+index 0000000..757097d
+--- /dev/null
++++ b/bsd/dev/surya_osm.c
+@@ -0,0 +1,85 @@
++/* SM7150 cluster clocks. Register layout: Xiaomi surya-q-oss,
++ * drivers/clk/qcom/clk-cpu-osm.c. OSM owns the voltage and PLL transitions. */
++#if defined(ARM64_BOARD_CONFIG_SURYA)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <mach/machine.h>
++#include <pexpert/pexpert.h>
++#include <vm/vm_kern.h>
++#include "surya_osm.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void sweet_usb_probe(void);
++extern int hz;
++void surya_osm_start(void);
++
++static void
++osm_cluster(const char *name, vm_offset_t domain, unsigned cores, unsigned target_khz, bool apply)
++{
++	volatile uint32_t *regs = (volatile uint32_t *)domain;
++	if (!(regs[0] & 1u)) {
++		printf("SURYA OSM %s: disabled\n", name);
++		return;
++	}
++	uint32_t lut[SURYA_OSM_ROWS];
++	for (unsigned i = 0; i < SURYA_OSM_ROWS; i++) {
++		lut[i] = regs[(0x110 + i * 32) / 4];
++	}
++	int target = surya_osm_find(lut, target_khz);
++	unsigned votes = (regs[0xbc / 4] & 1u) ? cores : 1;
++	printf("SURYA OSM %s: votes=%u target=%u kHz row=%d\n", name, votes, target_khz, target);
++	for (unsigned i = 0; i < votes; i++) {
++		volatile uint32_t *desired = regs + 0x920 / 4 + i;
++		uint32_t before = *desired;
++		/* Do not lower an existing firmware vote or touch undocumented fields. */
++		if (apply && target >= 0 && before < (uint32_t)target) {
++			*desired = (uint32_t)target;
++			__asm__ volatile("dsb sy" ::: "memory");
++		}
++		uint32_t after = *desired;
++		printf("SURYA OSM %s[%u]: requested row %u -> %u (%u kHz)\n", name, i,
++		    before, after, after < SURYA_OSM_ROWS ? surya_osm_khz(lut[after]) : 0);
++	}
++	uint32_t cycles = regs[0x9c0 / 4];
++	delay(1000);
++	printf("SURYA OSM %s: counter delta in ~1 ms = %u\n", name, regs[0x9c0 / 4] - cycles);
++}
++
++void
++surya_osm_start(void)
++{
++	int mode = 0, bench = 0, rw = 0;
++	(void)PE_parse_boot_argn("suryaosm", &mode, sizeof(mode));
++	(void)PE_parse_boot_argn("suryabench", &bench, sizeof(bench));
++	(void)PE_parse_boot_argn("ufsrw", &rw, sizeof(rw));
++	if (mode != 1 && mode != 2) return;
++	/* Only the RAM test may schedule a reset. Never reset a mounted writable root. */
++	char root[32] = {0};
++	(void)PE_parse_boot_argn("rd", root, sizeof(root));
++	bool test = bench == 1 && !rw && !strcmp(root, "md0");
++	if (test) sweet_usb_probe();
++	unsigned online = machine_info.logical_cpu;
++	printf("SURYA OSM: online=%u mode=%d bench=%u\n", online, mode, (unsigned)test);
++	/* Both clusters share one 16K-aligned mapping. The L3 vote is left to firmware. */
++	if (online >= 1 && online <= 8) {
++		vm_offset_t base = ml_io_map(0x18320000, 0x8000);
++		if (base) {
++			osm_cluster("A55", base + 0x3000, MIN(online, 6u), 1248000, mode == 2);
++			if (online > 6) osm_cluster("A76", base + 0x5800, online - 6, 1555200, mode == 2);
++		}
++	}
++	if (!test) return;
++	/* As in shim/shim.c, ask ABL for fastboot on the next warm boot. */
++	static int channel;
++	vm_offset_t imem = ml_io_map(0x146a8000, 0x4000);
++	printf("SURYA BENCH: RAM test complete, returning to Fastboot in 40 seconds\n");
++	(void)tsleep(&channel, PZERO, "suryabench", hz * 40);
++	if (!imem) return;
++	*(volatile uint32_t *)(imem + 0x265c) = 0x77665500u;
++	register uint64_t x0 __asm__("x0") = 0x84000009u; /* PSCI SYSTEM_RESET */
++	__asm__ volatile("dsb sy; smc #0" : "+r"(x0) : :
++	    "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
++	    "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
++}
++#endif
+diff --git a/bsd/dev/surya_osm.h b/bsd/dev/surya_osm.h
+new file mode 100644
+index 0000000..eff96ed
+--- /dev/null
++++ b/bsd/dev/surya_osm.h
+@@ -0,0 +1,27 @@
++#ifndef SURYA_OSM_H
++#define SURYA_OSM_H
++#include <stdint.h>
++
++#define SURYA_OSM_ROWS 40u
++
++static inline uint32_t
++surya_osm_khz(uint32_t row)
++{
++	return (row >> 30) ? (row & 255u) * 19200u : 300000u;
++}
++
++/* Preserve hardware indices. A duplicate frequency terminates the table.
++ * A row valid only for a single active core cannot serve a cluster. */
++static inline int
++surya_osm_find(const uint32_t *lut, uint32_t target)
++{
++	uint32_t last = 0;
++	for (unsigned i = 0; i < SURYA_OSM_ROWS; i++) {
++		uint32_t khz = surya_osm_khz(lut[i]);
++		if (khz <= last || khz > target) break;
++		if (khz == target && ((lut[i] >> 16) & 7u) != 1) return (int)i;
++		last = khz;
++	}
++	return -1;
++}
++#endif
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index d98dcac..7acc595 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -40,6 +40,7 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ void sweet_usb_probe(void);
+ static void sweet_usb_gadget_start(vm_offset_t dwc);
++static bool ud_serial;
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ 
+ #define GCC_PA                  0x00100000
+@@ -76,16 +77,17 @@ usb_rd(vm_offset_t base, uint32_t off)
+ void
+ sweet_usb_probe(void)
+ {
+-#if defined(ARM64_BOARD_CONFIG_SURYA)
+-	printf("SURYA: USB handoff unverified\n");
+-	return;
+-#endif
+ 	int enabled = 1;
+ 	uint32_t gdscr, cbcr[sizeof(usb_cbcr) / sizeof(usb_cbcr[0])];
+ 	bool clocks_on = true;
+ 
+ 	/* sweetusb=0 off, 1 (default) report state only, 2 also start the USB device */
+ 	PE_parse_boot_argn("sweetusb", &enabled, sizeof(enabled));
++#if defined(ARM64_BOARD_CONFIG_SURYA)
++	/* Only the RAM-only diagnostic calls this on SURYA. Keep ECM off. */
++	if (enabled != 3) return;
++	ud_serial = true;
++#endif
+ 	if (!enabled) {
+ 		return;
+ 	}
+@@ -123,6 +125,7 @@ sweet_usb_probe(void)
+ 	if (enabled >= 2) {
+ 		sweet_usb_gadget_start(dwc);
+ 	}
++	if (ud_serial) return;
+ 	if (cbcr[5] & CBCR_CLK_OFF) {
+ 		printf("SWEET USB: ahb2phy clock off; QUSB2 PHY not read\n");
+ 		return;
+@@ -232,6 +235,8 @@ static struct {
+ 	bool        data_in;        /* data stage direction */
+ 	uint32_t    events;
+ 	bool        configured;
++	bool        dtr;
++	uint64_t    log_pos;
+ 	uint8_t     data_alt;       /* data interface alternate setting */
+ 	/* network */
+ 	ifnet_t     ifp;
+@@ -341,6 +346,25 @@ static const uint8_t ud_dev_desc[18] = {
+ 	18, 1, 0x00, 0x02, 0x02, 0x00, 0x00, 64,
+ 	0x09, 0x12, 0x01, 0x00, 0x00, 0x01, 1, 2, 3, 1,
+ };
++/* CDC ACM for the SURYA bench. One bulk IN stream, no command interpreter.
++ * The host may toggle DTR to replay the captured boot log. */
++static const uint8_t ud_acm_dev[] = {
++	18, 1, 0, 2, 2, 2, 0, 64, 0x09, 0x12, 0x02, 0, 0, 1, 1, 2, 3, 1,
++};
++static const uint8_t ud_acm_cfg[] = {
++	9, 2, 67, 0, 2, 1, 0, 0x80, 250,
++	9, 4, 0, 0, 1, 2, 2, 1, 0,
++	5, 0x24, 0, 0x10, 1,
++	5, 0x24, 1, 0, 1,
++	4, 0x24, 2, 2,
++	5, 0x24, 6, 0, 1,
++	7, 5, 0x82, 3, 16, 0, 9,
++	9, 4, 1, 0, 2, 0x0a, 0, 0, 0,
++	7, 5, 0x81, 2, 0, 2, 0,
++	7, 5, 0x01, 2, 0, 2, 0,
++};
++static uint8_t ud_coding[7] = { 0x00, 0xc2, 1, 0, 0, 0, 8 }; /* 115200 8N1 */
++static bool ud_set_coding;
+ static const uint8_t ud_cfg_desc[80] = {
+ 	9, 2, 80, 0, 2, 1, 0, 0x80, 250,                /* config: 2 interfaces, 500 mA */
+ 	9, 4, 0, 0, 1, 0x02, 0x06, 0x00, 0,             /* comm interface 0: CDC ECM, 1 endpoint */
+@@ -370,6 +394,8 @@ ud_string(unsigned idx, uint8_t *out)
+ 		return 0;
+ 	}
+ 	const char *str = ud_strings[idx];
++	if (ud_serial && idx == 2) str = "SURYA RAM diagnostics";
++	if (ud_serial && idx == 3) str = "SURYA01";
+ 	uint32_t n = 2;
+ 	for (; *str && n < 126; str++) {
+ 		out[n++] = (uint8_t)*str;
+@@ -416,6 +442,7 @@ ud_configure(void)
+ 	}
+ 	dwc_wr(DALEPENA, dwc_rd(DALEPENA) | (1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT));
+ 	ud.configured = true;
++	if (ud_serial) return;
+ 	ud_rx_arm();
+ 	printf("SWEET USB: ECM endpoints configured\n");
+ }
+@@ -434,14 +461,33 @@ ud_setup(void)
+ 
+ 	printf("SWEET USB: setup %02x %02x %04x %04x len %u\n", type, req, value, index, length);
+ 	ud.data_in = (type & 0x80) != 0;
+-	if ((type & 0x60) == 0x20) {    /* class request (e.g. SET_ETHERNET_PACKET_FILTER) */
++	ud_set_coding = false;
++	if (ud_serial && (type & 0x60) == 0x20) {
++		if (type == 0x21 && req == 0x22 && !length && !index) {
++			if ((value & 1) && !ud.dtr) ud.log_pos = 0;
++			ud.dtr = (value & 1) != 0;
++		} else if (type == 0xa1 && req == 0x21 && !index && length == sizeof(ud_coding)) {
++			memcpy(data, ud_coding, sizeof(ud_coding));
++			n = sizeof(ud_coding);
++		} else if (type == 0x21 && req == 0x20 && !index && length == sizeof(ud_coding)) {
++			ud_set_coding = true;
++		} else {
++			ok = false;
++		}
++	} else if ((type & 0x60) == 0x20) {    /* class request (e.g. SET_ETHERNET_PACKET_FILTER) */
+ 		ok = (length == 0);
+ 	} else if ((type & 0x60) != 0) {
+ 		ok = false;
+ 	} else if (req == 6) {          /* GET_DESCRIPTOR */
+ 		switch (value >> 8) {
+-		case 1: memcpy(data, ud_dev_desc, sizeof(ud_dev_desc)); n = sizeof(ud_dev_desc); break;
+-		case 2: memcpy(data, ud_cfg_desc, sizeof(ud_cfg_desc)); n = sizeof(ud_cfg_desc); break;
++		case 1:
++			n = sizeof(ud_dev_desc);
++			memcpy(data, ud_serial ? ud_acm_dev : ud_dev_desc, n);
++			break;
++		case 2:
++			n = ud_serial ? sizeof(ud_acm_cfg) : sizeof(ud_cfg_desc);
++			memcpy(data, ud_serial ? ud_acm_cfg : ud_cfg_desc, n);
++			break;
+ 		case 3: n = ud_string(value & 0xff, data); ok = n != 0; break;
+ 		default: ok = false; break;
+ 		}
+@@ -459,7 +505,7 @@ ud_setup(void)
+ 	} else if (req == 0) {          /* GET_STATUS */
+ 		data[0] = 0; data[1] = 0; n = 2;
+ 	} else if (req == 11) {         /* SET_INTERFACE */
+-		if (index == 1) {
++		if (!ud_serial && index == 1) {
+ 			ud.data_alt = (uint8_t)value;
+ 			if (value == 1 && ud.configured) {
+ 				ud_notify_connected();
+@@ -714,6 +760,10 @@ ud_event(uint32_t ev)
+ 	if (ev & 1) {                   /* device event */
+ 		uint32_t type = (ev >> 8) & 0xf;
+ 		if (type == 1) {        /* USB reset */
++			if (ud_serial) {
++				ud.configured = ud.dtr = ud.tx_busy = false;
++				ud.log_pos = 0;
++			}
+ 			dwc_wr(DCFG, dwc_rd(DCFG) & ~(0x7fu << 3));
+ 			printf("SWEET USB: bus reset\n");
+ 		} else if (type == 2) { /* connect done */
+@@ -733,6 +783,10 @@ ud_event(uint32_t ev)
+ 	unsigned type = (ev >> 6) & 0xf;
+ 	unsigned status = (ev >> 12) & 0xf;
+ 
++	if (ud_serial && ep > 1) {
++		if (ep == EP_TX && type == 1) ud.tx_busy = false;
++		return;
++	}
+ 	if (ep == EP_RX && type == 1) {
+ 		ud_rx_done();
+ 		return;
+@@ -760,6 +814,11 @@ ud_event(uint32_t ev)
+ 			ud_setup();
+ 			break;
+ 		case EP0_DATA:
++			if (ud_set_coding) {
++				ud_sync(UD_DATA, sizeof(ud_coding));
++				memcpy(ud_coding, (const void *)(ud.dma + UD_DATA), sizeof(ud_coding));
++				ud_set_coding = false;
++			}
+ 			ud.state = EP0_WAIT_STATUS3;
+ 			break;
+ 		case EP0_STATUS:
+@@ -779,6 +838,8 @@ ud_event(uint32_t ev)
+ 	}
+ }
+ 
++extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
++
+ static void
+ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+@@ -797,7 +858,15 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ 			}
+ 			dwc_wr(GEVNTCOUNT, count);
+ 		}
+-		if ((++ticks % 30000) == 0) {
++		if (ud_serial && ud.configured && ud.dtr && !ud.tx_busy) {
++			/* Short packets finish host reads even at the end of the log. */
++			uint32_t n = sweet_log_copy(&ud.log_pos, (char *)(ud.dma + UD_TX), 511);
++			if (n) {
++				ud.tx_busy = true;
++				ud_start_trb(EP_TX, UD_TRB_TX, UD_TX, n, TRBCTL_NORMAL);
++			}
++		}
++		if (!ud_serial && (++ticks % 30000) == 0) {
+ 			printf("SWEET USB: ue0 rx %llu tx %llu frames\n", ud.rx_frames, ud.tx_frames);
+ 		}
+ 		ud_sleep_ms(1);
+@@ -811,7 +880,6 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+  * so the boot is included. Nothing here may print (it would feed itself).
+  * Boot-arg sweetusblog=0 disables it.
+  */
+-extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
+ extern uint64_t sweet_log_position(void);
+ 
+ static void
+@@ -868,7 +936,7 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 		return;
+ 	}
+ 	ud.dma_pa = ptoa_64(pn);
+-	ud_if_create();
++	if (!ud_serial) ud_if_create();
+ 
+ 	/* Device controller soft reset (PHY and global setup stay as ABL left them). */
+ 	dwc_wr(DCTL, DCTL_CSFTRST);
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 2218e7f..0676219 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1103,6 +1103,8 @@ bsdinit_task(void)
+ 	bsd_init_kprintf("bsd_do_post - done");
+ 
+ #if defined(ARM64_BOARD_CONFIG_SURYA)
++	extern void surya_osm_start(void);
++	surya_osm_start();
+ 	extern void surya_gpu_pt_diagnostic(void);
+ 	surya_gpu_pt_diagnostic();
+ 	extern void surya_touch_boot_report(void);

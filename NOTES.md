@@ -1,5 +1,8 @@
 # Active project: Poco X3 NFC (surya), 2026-10-19
 
+## 2026-12-13 — Проверка CPU из RAM и консоль USB
+0112 добавляет cpu-bench из RAM с журналом USB, OSM и автоматическим возвратом в загрузчик. Профиль osm для GUI включается отдельно. Обе функции ещё требуют проверки на плате.
+
 ## 2026-12-13 — Восстановление сборки Huaxing на Windows и переход CI на Xcode 16
 См. WORKLOG.md. В recovery подтверждены Huaxing и существующий HFSX с launchd и SpringBoard. Сборка для текущей геометрии, локальные файлы в research/macos-bundle. На Windows проверены FDT и ядро CI 40684877858. Порядок работ по просьбе владельца — CPU, GPU, Wi-Fi, Bluetooth. Патч 0111 для macos-15, первый запуск ещё предстоит.
 

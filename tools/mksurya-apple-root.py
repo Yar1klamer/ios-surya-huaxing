@@ -13,6 +13,7 @@ p.add_argument('adt', type=Path)
 p.add_argument('out', type=Path)
 p.add_argument('--diagnostic', action='store_true', help='tee selected daemon stderr from /dev/null to console')
 p.add_argument('--gui', action='store_true', help='clean GUI boot: mute console on first frame present and set sweetfb_hz=30')
+p.add_argument('--osm', action='store_true', help='GUI with SM7150 cluster frequency votes (patch 0112)')
 p.add_argument('--touch-diagnostic', action='store_true', help='enable touch with visible console diagnostics')
 
 p.add_argument('--touch-firmware', type=Path, help='pinned Poco touch controller RAM firmware (Tianma or Huaxing image; the panel is taken from its hash)')
@@ -27,6 +28,8 @@ p.add_argument('--gpu-core-stage', type=int, default=0, help='G3: run the 3D cor
 p.add_argument('--zap-dir', type=Path, help='directory with the pinned a615_zap.mdt and a615_zap.b02')
 
 a = p.parse_args()
+if a.osm:
+    a.gui = True
 if a.gpu_core_stage:
     if a.gpu_core_stage not in surya.GPU_CORE_STAGES:
         raise SystemExit('--gpu-core-stage must be one of %s' % (surya.GPU_CORE_STAGES,))
@@ -41,7 +44,22 @@ if b'SURYA: bounded Apple root writes armed' not in kernel:
 m = mkpayload.parse_macho(kernel)
 if m['cputype'] != 0x100000c or m['cpusub'] != 0:
     raise SystemExit('SURYA requires plain arm64')
-cmdline = surya.gpu_core_cmdline(a.gpu_core_stage) if a.gpu_core_stage else surya.APPLE_GPU_ZAP_CMDLINE if a.gpu_zap_diagnostic else surya.APPLE_GPU_PT_CMDLINE if a.gpu_table_diagnostic else surya.APPLE_TOUCH_CMDLINE if a.touch_diagnostic else surya.APPLE_GUI_CMDLINE if a.gui else (surya.APPLE_DIAGNOSTIC_CMDLINE if a.diagnostic else surya.APPLE_CMDLINE)
+if a.gpu_core_stage:
+    cmdline = surya.gpu_core_cmdline(a.gpu_core_stage)
+elif a.gpu_zap_diagnostic:
+    cmdline = surya.APPLE_GPU_ZAP_CMDLINE
+elif a.gpu_table_diagnostic:
+    cmdline = surya.APPLE_GPU_PT_CMDLINE
+elif a.touch_diagnostic:
+    cmdline = surya.APPLE_TOUCH_CMDLINE
+elif a.osm:
+    if b'SURYA OSM: online=' not in kernel:
+        raise SystemExit('kernel lacks SURYA OSM support')
+    cmdline = surya.APPLE_OSM_CMDLINE
+elif a.gui:
+    cmdline = surya.APPLE_GUI_CMDLINE
+else:
+    cmdline = surya.APPLE_DIAGNOSTIC_CMDLINE if a.diagnostic else surya.APPLE_CMDLINE
 cmdline = surya.with_cpus(cmdline, a.cpus)
 if (a.gpu_table_diagnostic or a.gpu_zap_diagnostic) and b'SURYA GPU PAGE TABLE DIAGNOSTIC' not in kernel:
     raise SystemExit('kernel lacks SURYA GPU table diagnostic')
