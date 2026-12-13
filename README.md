@@ -4,10 +4,15 @@ Adaptation of [ios-sweet](https://github.com/dipa-studio/ios-sweet), pinned at
 `11da58bd050672960c0a83b5bef2176047eea479`. Target: **Poco X3 NFC (`surya`),
 SM7150 / Snapdragon 732G**. Other Poco X3 variants are not targets.
 
-**This fork targets the Huaxing panel.** Recovery confirmed the NT36672C
-Huaxing display and an existing Apple HFSX volume with launchd, dyld and
-SpringBoard. The Lock Screen and touch results from the earlier Tianma unit
-belong to that unit. The current kernel still needs a physical GUI test.
+**iOS booted on a physical Huaxing POCO X3 NFC.** On 2026-12-14 the owner
+confirmed the iOS interface opened and touch worked on the NT36672C Huaxing
+panel. The successful temporary boot used the [0115 kernel](https://github.com/Yar1klamer/ios-surya-huaxing/actions/runs/49112460104),
+the GUI profile with `cpus=6` and an existing HFSX system in userdata.
+See the [work log](WORKLOG.md) for the image digest and observations.
+
+The boot partition still holds Android, which expects F2FS on this unit.
+The installed HFSX volume needs another temporary GUI boot after a restart.
+Avoid Android system boot, factory reset and data formatting on this layout.
 
 | Area | Evidence | Open work on Huaxing |
 |---|---|---|
@@ -16,9 +21,8 @@ belong to that unit. The current kernel still needs a physical GUI test.
 | Wi-Fi | [WLFW message tests](docs/SURYA-RADIO.md) through board identification | Modem, QRTR, memory setup, network driver and association |
 | Bluetooth | Recovery returned the WCN3990 ROM version. The host verified firmware framing | XNU power, UART, firmware transfer and pairing |
 
-Use the [RAM diagnostic profiles](docs/SURYA-BENCH.md) before trying
-the writable GUI. See [graphics bring-up](docs/graphics-bringup.md) for
-the earlier graphics work.
+The [RAM diagnostics](docs/SURYA-BENCH.md) are separate hardware tests.
+See [graphics bring-up](docs/graphics-bringup.md) for the earlier graphics work.
 Upstream Redmi Note 10 Pro results belong to that device. Its original
 [README](README.sweet.md) is preserved as reference; its userdata-erasing
 installation steps are not the procedure for this Poco port.
