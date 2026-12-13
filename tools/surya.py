@@ -88,7 +88,7 @@ def build(base, size, *, seed=None, qemu=False, product=None, storage=None, appl
         raise ValueError('cpus must be 1..8 (cores 0-5 A55, 6-7 A76)')
     if apple_root and (not storage or not product or size < 0x80000000):
         raise ValueError('Apple root requires storage proof, product ADT and >=2 GiB RAM')
-    root = mkadt.build(seed=seed, qemu=qemu, product_path=None)
+    root = mkadt.build(seed=seed, qemu=qemu, product_path=None, qemu_cpus=cpus if qemu else 1)
     setprop(root, 'compatible', mkadt.cstr('D22AP') + mkadt.cstr('iPhone10,3') +
             mkadt.cstr('xiaomi,surya') + mkadt.cstr('qcom,sm7150') + mkadt.cstr('AppleARM'))
     setprop(root, 'surya-port-revision', mkadt.cstr('ramdisk-1'))
@@ -141,7 +141,30 @@ def build(base, size, *, seed=None, qemu=False, product=None, storage=None, appl
     return root
 
 
-def validate_payload(blob):
+def validate_topology(root, count, *, target=None):
+    """Keep PSCI conduit, MPIDRs and interrupt controller on the same board."""
+    gic = child(child(root, 'arm-io'), 'gic')
+    virtual = gic.prop('virtual-timer-intid') == mkadt.u32(mkadt.QEMU_VTIMER_INTID)
+    board = 'qemu' if virtual else 'phone'
+    if target is not None and target != board:
+        raise ValueError(f'expected {target} topology, found {board}')
+    gd, gr, irq = ((mkadt.QEMU_GICD, mkadt.QEMU_GICR, mkadt.QEMU_VTIMER_INTID)
+                   if virtual else (mkadt.GICD, mkadt.GICR, mkadt.VTIMER_INTID))
+    if (gic.prop('reg') != mkadt.u64(gd - mkadt.SOC_BASE, mkadt.GICD_SIZE,
+                                     gr - mkadt.SOC_BASE, mkadt.GICR_SIZE)
+            or gic.prop('virtual-timer-intid') != mkadt.u32(irq)):
+        raise ValueError('invalid interrupt controller for CPU topology')
+    nodes = child(root, 'cpus').children
+    if not 1 <= count <= 8 or count != len(nodes):
+        raise ValueError('cpus= boot argument does not match the ADT CPU nodes')
+    for core, node in enumerate(nodes):
+        if (node.prop('reg') != mkadt.u32(core if virtual else core << 8)
+                or node.prop('surya-qemu-psci') != (mkadt.u32(1) if virtual and count > 1 else None)):
+            raise ValueError(f'invalid MPIDR or PSCI conduit on cpu{core}')
+    return board
+
+
+def validate_payload(blob, *, target=None):
     """Validate the isolated RAM-disk or explicit bounded Apple-root boot profile."""
     import mkpayload
     if len(blob) < mkpayload.SEG_TABLE or blob[:8] != b'SWEETXNU':
@@ -197,8 +220,9 @@ def validate_payload(blob):
     if m_cpus is None or with_cpus(cmd, 1) not in allowed_cmdlines:
         raise ValueError('command line does not match the SURYA boot profile')
     cpu_count = int(m_cpus.group(1))
-    if not 1 <= cpu_count <= 8 or cpu_count != len(child(root, 'cpus').children):
-        raise ValueError('cpus= boot argument does not match the ADT CPU nodes')
+    board = validate_topology(root, cpu_count, target=target)
+    if board == 'qemu' and (apple_root or ufs_nodes):
+        raise ValueError('QEMU only supports the RAM disk')
     if 'suryabench=1' in cmd and ufs_nodes:
         raise ValueError('the RAM diagnostic requires a tree without storage')
     touch_chosen = child(root, 'chosen')

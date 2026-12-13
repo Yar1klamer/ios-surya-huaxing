@@ -28,11 +28,19 @@ class UnixnuVendorTests(unittest.TestCase):
                 result=subprocess.run([exe],check=True,capture_output=True,text=True,timeout=20)
                 self.assertIn('PASS',result.stdout,name)
 
-    @unittest.skipUnless(shutil.which('aarch64-linux-gnu-gcc'),'ARM64 cross compiler required')
+    @unittest.skipUnless(shutil.which('aarch64-linux-gnu-gcc') or shutil.which('clang'),
+                         'ARM64 cross compiler required')
     def test_real_mmio_adapter_cross_compiles(self):
         src=VENDOR/'ArmSmmu4K'
+        cc = (['aarch64-linux-gnu-gcc'] if shutil.which('aarch64-linux-gnu-gcc') else
+              ['clang', '--target=aarch64-none-elf'])
         with tempfile.TemporaryDirectory() as d:
-            subprocess.run(['aarch64-linux-gnu-gcc','-std=c11','-ffreestanding','-Wall','-Wextra','-Werror','-c',str(src/'ArmSmmu4KMmio.c'),'-o',str(Path(d)/'mmio.o')],check=True,capture_output=True)
+            obj = Path(d) / 'mmio.o'
+            subprocess.run([*cc,'-std=c11','-ffreestanding','-Wall','-Wextra','-Werror','-c',
+                            str(src/'ArmSmmu4KMmio.c'),'-o',str(obj)],check=True)
+            header = obj.read_bytes()[:20]
+            self.assertEqual(header[:6], b'\x7fELF\x02\x01')
+            self.assertEqual(int.from_bytes(header[18:20], 'little'), 183)  # EM_AARCH64
 
     @unittest.skipUnless(shutil.which('c++'),'C++ compiler required')
     def test_exact_native_adreno_wire_layout(self):

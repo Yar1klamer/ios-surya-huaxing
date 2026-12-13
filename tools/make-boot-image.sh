@@ -47,6 +47,7 @@ else
 	fi
 	"$PYTHON" "$REPO/tools/mksurya-apple-root.py" "$KERNEL" "$ADT" "$WORK/payload.bin" "${ARGS[@]}" --cpus "$CPUS"
 fi
+"$PYTHON" "$REPO/tools/check-surya-payload.py" "$WORK/payload.bin"
 "$PYTHON" "$BUNDLE/mkbootimg/mkbootimg.py" --header_version 2 --os_version 16.0.0 --os_patch_level 2026-10 \
 	--kernel "$BUNDLE/shim-Image" --ramdisk "$WORK/payload.bin" --dtb "$BUNDLE/stock.dtb" \
 	--pagesize 0x1000 --base 0 --kernel_offset 0x8000 --ramdisk_offset 0x1000000 --second_offset 0 \

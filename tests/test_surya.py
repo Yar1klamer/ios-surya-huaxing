@@ -56,6 +56,22 @@ class SuryaTests(unittest.TestCase):
         gic = surya.child(surya.child(tree, 'arm-io'), 'gic')
         self.assertEqual(props(gic)['virtual-timer-intid'], mkadt.u32(27))
 
+    def test_smp_conduit_and_affinity_follow_gic(self):
+        for count in (1, 2, 6, 8):
+            for virtual in (True, False):
+                tree = surya.build(0xb0000000, 0x20000000, qemu=virtual, cpus=count)
+                board = 'qemu' if virtual else 'phone'
+                self.assertEqual(surya.validate_topology(tree, count, target=board), board)
+                with self.assertRaisesRegex(ValueError, 'expected'):
+                    surya.validate_topology(tree, count, target='phone' if virtual else 'qemu')
+                nodes = surya.child(tree, 'cpus').children
+                self.assertEqual(len(nodes), count)
+                for i, cpu in enumerate(nodes):
+                    self.assertEqual(cpu.prop('reg'), mkadt.u32(i if virtual else i << 8))
+                surya.setprop(nodes[-1], 'surya-qemu-psci', mkadt.u32(2))
+                with self.assertRaisesRegex(ValueError, 'PSCI'):
+                    surya.validate_topology(tree, count)
+
     def test_storage_probe_requires_measured_controller_and_no_writes(self):
         evidence = dict(board='surya', soc_id=365, disk_writes_allowed=False,
                         controller=dict(base=0x1d84000, size=0x3000,

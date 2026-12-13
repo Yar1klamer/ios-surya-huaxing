@@ -161,18 +161,22 @@ def screen_result(screen, unknown):
     return {'status': status, 'unknown_glyphs': unknown, 'snapshot_only': True}
 
 
-def qmp(sock_path, *cmds, pmemsave=None):
+def qmp(sock_path, *cmds, pmemsave=None, process=None):
     """Run QEMU human-monitor commands over QMP (synchronous, unlike the echoing HMP socket)."""
-    s = socket.socket(socket.AF_UNIX)
-    s.connect(sock_path)
-    f = s.makefile('rw')
-    f.readline()
+    if process is not None:
+        reader, writer = process.stdout, process.stdin
+    else:
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(sock_path)
+        reader = writer = s.makefile('rw')
+    if 'QMP' not in json.loads(reader.readline()):
+        raise RuntimeError('missing QMP greeting')
 
     def call(execute, **args):
-        f.write(json.dumps({'execute': execute, 'arguments': args}) + '\n')
-        f.flush()
+        writer.write(json.dumps({'execute': execute, 'arguments': args}) + '\n')
+        writer.flush()
         while True:
-            r = json.loads(f.readline())
+            r = json.loads(reader.readline())
             if 'return' in r or 'error' in r:
                 return r
 
@@ -187,7 +191,9 @@ def qmp(sock_path, *cmds, pmemsave=None):
         r = call('pmemsave', val=pmemsave[0], size=pmemsave[1], filename=pmemsave[2])
         if 'error' in r:
             print(f'qmp pmemsave: {r["error"]}', file=sys.stderr)
-    s.close()
+    if process is None:
+        reader.close()
+        s.close()
     return out
 
 
@@ -224,6 +230,8 @@ def main():
     ap.add_argument('--gdb', action='store_true', help='start halted, gdb stub on :1234, no timeout')
     ap.add_argument('--hmp', action='append', default=[], help='extra monitor command run after stop (repeatable), e.g. "x /8gx 0xfffffe..."')
     ap.add_argument('--cpu', default='cortex-a76', help='QEMU CPU model (default: cortex-a76)')
+    ap.add_argument('--smp', type=int, default=1, choices=range(1, 9),
+                    help='number of virtual CPUs (SURYA SMP requires patch 0116)')
     ap.add_argument('--kernel', help='matching unstripped kernel, for exact framebuffer text decoding (uses llvm-nm)')
     ap.add_argument('--fail-on-panic', action='store_true', help='exit 2 for a visible panic, 3 for incomplete/blank decoding; requires --kernel')
     ap.add_argument('--live-serial', action='store_true', help='stream serial console output to stdout in real time')
@@ -251,6 +259,17 @@ def main():
         return 1
 
     payload = open(a.payload, 'rb').read()
+    tree_off, tree_size = struct.unpack_from('<QQ', payload, 0x20)
+    if a.smp > 1 or b'surya-qemu-psci' in payload[tree_off:tree_off + tree_size]:
+        import surya
+        try:
+            profile = surya.validate_payload(payload, target='qemu')
+        except ValueError as exc:
+            ap.error(str(exc))
+        if f'cpus={a.smp}' not in profile['cmdline'].split():
+            ap.error('--smp must match the SURYA cpus= argument')
+        if b'surya-qemu-psci' not in payload[:tree_off]:
+            ap.error('QEMU SMP requires an XNU kernel with patch 0116')
     font = None
     if a.kernel:
         symbols = subprocess.check_output(['llvm-nm', '--defined-only', a.kernel], text=True)
@@ -260,7 +279,7 @@ def main():
             ap.error('kernel must contain exactly one _iso_font symbol')
         font = payload_data(payload, fonts[0], 256 * 16)
     os.makedirs(a.outdir, exist_ok=True)
-    out = os.path.abspath(a.outdir)
+    out = os.path.abspath(a.outdir).replace(os.sep, '/')
 
     phys_base, img, ba_pa, entry_pa = build_image(payload)
     open(f'{out}/ram.bin', 'wb').write(img)
@@ -272,9 +291,13 @@ def main():
         os.unlink(mon)
     # virt RAM starts at 0x40000000: cover the payload's RAM (mkadt.py --highmem needs 8G).
     mem_size = struct.unpack_from('<Q', payload, 0x40)[0]
-    ram_gib = max(4, -(-(phys_base + mem_size - 0x40000000) // (1 << 30)))
-    cmd = ['qemu-system-aarch64', '-M', 'virt,gic-version=3', '-cpu', a.cpu, '-smp', '1', '-m', f'{ram_gib}G',
-           '-nographic', '-serial', f'file:{out}/serial.txt', '-qmp', f'unix:{mon},server,nowait',
+    ram_gib = max(2, -(-(phys_base + mem_size - 0x40000000) // (1 << 30)))
+    # Windows QEMU builds need no Unix sockets or listening TCP ports.
+    pipes = os.name == 'nt' and not a.gdb
+    channel = 'stdio' if pipes else f'unix:{mon},server,nowait'
+    cmd = ['qemu-system-aarch64', '-M', 'virt,gic-version=3', '-cpu', a.cpu, '-smp', str(a.smp), '-m', f'{ram_gib}G',
+           '-nographic', '-monitor', 'none', '-nic', 'none',
+           '-serial', f'file:{out}/serial.txt', '-qmp', channel,
            '-d', 'int,guest_errors,unimp', '-D', f'{out}/qemu.log', '-no-reboot',
            '-device', f'loader,file={out}/ram.bin,addr={phys_base:#x},force-raw=on',
            '-device', f'loader,file={out}/stub.bin,addr={STUB_PA:#x},force-raw=on',
@@ -287,7 +310,11 @@ def main():
     serial_pos = 0
 
     try:
-        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+        if pipes:
+            p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 text=True, encoding='utf-8', creationflags=subprocess.CREATE_NO_WINDOW)
+        else:
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
         if a.gdb:
             print('gdb stub on :1234; QMP socket:', mon, file=sys.stderr)
             p.wait()
@@ -304,7 +331,9 @@ def main():
 
         result = {'status': 'qemu_exited', 'qemu_returncode': p.returncode}
         if p.poll() is None:
-            _, regs, *extra = qmp(mon, 'stop', 'info registers', *a.hmp, pmemsave=(FB_BASE, FB_STRIDE * FB_H, f'{out}/fb.raw'))
+            _, regs, *extra = qmp(mon, 'stop', 'info registers', *a.hmp,
+                                  pmemsave=(FB_BASE, FB_STRIDE * FB_H, f'{out}/fb.raw'),
+                                  process=p if pipes else None)
             open(f'{out}/regs.txt', 'w').write(regs + ''.join(f'\n(qemu) {c}\n{r}' for c, r in zip(a.hmp, extra)))
             p.kill()
             p.wait()
@@ -337,6 +366,12 @@ def main():
             p.wait()
         return 130
     finally:
+        if p and p.poll() is None:
+            p.kill()
+            p.wait()
+        if p and pipes:
+            p.stdin.close()
+            p.stdout.close()
         ram_file = f'{out}/ram.bin'
         if os.path.exists(ram_file):
             try:
