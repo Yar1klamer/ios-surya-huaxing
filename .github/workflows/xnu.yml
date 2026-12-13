@@ -42,8 +42,8 @@ env:
 jobs:
   build:
     # Patch 0111 supplies the IORPC.kernelContent field used by Xcode 16 iig.
-    # Cross-compile ARM64 on Intel for pushes while Arm runners are congested.
-    runs-on: ${{ inputs.build_runner || 'macos-15-intel' }}
+    # Keep pushes on the host used for the last successful SURYA kernel.
+    runs-on: ${{ inputs.build_runner || 'macos-15' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
