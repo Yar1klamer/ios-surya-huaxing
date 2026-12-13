@@ -19,6 +19,7 @@ CMDLINE = ('debug=0xc serial=3 cpus=1 keepsyms=1 -enable_kprintf_spam '
            'sweetbattery=0 sweetlog=0 ufsrw=0 rootrw=0')
 CPU_BENCH_CMDLINE = CMDLINE.replace('sweetusb=0', 'sweetusb=3') + ' suryabench=1 suryaosm=2'
 GPU_BENCH_CMDLINE = CPU_BENCH_CMDLINE + ' suryagpummu=1 suryazap=1 suryacore=3'
+RADIO_BENCH_CMDLINE = CPU_BENCH_CMDLINE + ' suryaradio=1'
 GMU_SHA256 = '9ef10b2b179054fb57af25008e29feb24300c2eaaeabf907bd741786bbacbf2e'
 APPLE_CMDLINE = ('debug=0xc serial=3 cpus=1 keepsyms=1 -enable_kprintf_spam '
                  '-noprogress rd=ufsroot0 ufsroot=userdata unentitled_ios_sim_launch=1 '
@@ -190,7 +191,7 @@ def validate_payload(blob):
                             APPLE_OSM_CMDLINE, APPLE_TOUCH_CMDLINE, APPLE_GPU_PT_CMDLINE,
                             APPLE_GPU_ZAP_CMDLINE) + APPLE_GPU_CORE_CMDLINES
     else:
-        allowed_cmdlines = (CMDLINE, CPU_BENCH_CMDLINE, GPU_BENCH_CMDLINE)
+        allowed_cmdlines = (CMDLINE, CPU_BENCH_CMDLINE, GPU_BENCH_CMDLINE, RADIO_BENCH_CMDLINE)
     # Only the cpus=N value may differ, and it must match the ADT's CPU nodes.
     m_cpus = re.search(r'\bcpus=(\d+)', cmd)
     if m_cpus is None or with_cpus(cmd, 1) not in allowed_cmdlines:

@@ -1,0 +1,184 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 133537b..1ac968f 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -118,6 +118,7 @@ bsd/dev/surya_tz.c			standard
+ bsd/dev/surya_zap.c			standard
+ bsd/dev/surya_gpu_core.c		standard
+ bsd/dev/surya_osm.c			standard
++bsd/dev/surya_radio.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+diff --git a/bsd/dev/surya_osm.c b/bsd/dev/surya_osm.c
+index 1aee1b3..0b07d7e 100644
+--- a/bsd/dev/surya_osm.c
++++ b/bsd/dev/surya_osm.c
+@@ -17,6 +17,7 @@ extern void sweet_usb_probe(void);
+ extern int hz;
+ void surya_osm_start(void);
+ extern void surya_gpu_pt_diagnostic(void);
++extern void surya_radio_probe(void);
+ 
+ static void
+ bench_gpu(void *arg __unused, wait_result_t wr __unused)
+@@ -89,6 +90,9 @@ surya_osm_start(void)
+ 	/* As in shim/shim.c, ask ABL for fastboot on the next warm boot. */
+ 	static int channel;
+ 	vm_offset_t imem = ml_io_map(0x146a8000, 0x4000);
++	int radio = 0;
++	(void)PE_parse_boot_argn("suryaradio", &radio, sizeof(radio));
++	if (radio == 1) surya_radio_probe();
+ 	int gpu = 0;
+ 	(void)PE_parse_boot_argn("suryagpummu", &gpu, sizeof(gpu));
+ 	if (gpu == 1 && imem) {
+diff --git a/bsd/dev/surya_radio.c b/bsd/dev/surya_radio.c
+new file mode 100644
+index 0000000..8f3fd45
+--- /dev/null
++++ b/bsd/dev/surya_radio.c
+@@ -0,0 +1,70 @@
++/* POCO X3 NFC, RAM diagnostics only. No power changes to the modem or BT rails.
++ * Clock branch offsets from Xiaomi surya-q-oss gcc-sdmmagpie.c.
++ * SMEM, GENI and ICNSS resources verified against this board's device tree. */
++#if defined(ARM64_BOARD_CONFIG_SURYA)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <vm/vm_kern.h>
++#include "surya_radio.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++void surya_radio_probe(void);
++
++static void
++sr_bt(void)
++{
++	volatile uint32_t *gcc = (volatile uint32_t *)ml_io_map(0x100000, 0x54000);
++	if (!gcc) {
++		printf("SURYA RADIO BT: GCC unavailable\n");
++		return;
++	}
++	/* QUPv3 wrapper 0 AHBs, core, core2x and serial engine 3 only. */
++	const uint32_t mask = (15u << 6) | (1u << 13);
++	volatile uint32_t *vote = gcc + 0x5200c / 4;
++	uint32_t added = mask & ~*vote;
++	*vote |= added;
++	__asm__ volatile("dsb sy" ::: "memory");
++	const uint32_t branch[] = {0x17004, 0x17008, 0x1700c, 0x17014, 0x173c0};
++	for (unsigned i = 0; i < sizeof(branch) / sizeof(branch[0]); i++) {
++		unsigned wait = 1000;
++		while ((sr_u32(gcc, branch[i]) & (1u << 31)) && wait) {
++			delay(1);
++			--wait;
++		}
++		if (!wait) {
++			printf("SURYA RADIO BT: gated branch=%#x\n", branch[i]);
++			goto restore;
++		}
++	}
++	volatile uint32_t *se = (volatile uint32_t *)ml_io_map(0x88c000, 0x4000);
++	if (se) {
++		uint32_t fw = sr_u32(se, 0x68);
++		uint32_t protocol = (fw >> 8) & 0xffu;
++		printf("SURYA RADIO BT: GENI SE3 protocol=%u fw=%#x uart=%u status=%#x\n",
++		    protocol, fw & 0xffu, (unsigned)(protocol == 2), sr_u32(se, 0x40));
++	} else {
++		printf("SURYA RADIO BT: GENI unavailable\n");
++	}
++restore:
++	*vote &= ~added;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++void
++surya_radio_probe(void)
++{
++	sr_bt();
++	/* The WLAN firmware is a modem service. Check the transport first.
++	 * Do not access ICNSS MMIO (0x18800000) until WLFW reports ready. */
++	const volatile uint32_t *smem = (const volatile uint32_t *)ml_io_map(0x86000000, SR_SMEM_SIZE);
++	if (!smem) {
++		printf("SURYA RADIO WLAN: SMEM unavailable\n");
++		return;
++	}
++	struct sr_link link;
++	int result = sr_inspect(smem, &link);
++	printf("SURYA RADIO WLAN: SMEM code=%d GLINK descriptor=%u tx=%u rx=%u SMP2P=%u/%u\n",
++	    result, link.descriptor, link.tx, link.rx, link.wlan_local, link.wlan_remote);
++}
++#endif
+diff --git a/bsd/dev/surya_radio.h b/bsd/dev/surya_radio.h
+new file mode 100644
+index 0000000..c1d3a3f
+--- /dev/null
++++ b/bsd/dev/surya_radio.h
+@@ -0,0 +1,68 @@
++/* SM7150 SMEM v12. Only inspect the AP/modem partition metadata.
++ * The table and item formats follow drivers/soc/qcom/smem.c in Linux. */
++#ifndef SURYA_RADIO_H
++#define SURYA_RADIO_H
++#include <stdint.h>
++
++#define SR_SMEM_SIZE 0x200000u
++#define SR_TOC (SR_SMEM_SIZE - 4096u)
++struct sr_link {
++	uint32_t descriptor, tx, rx, wlan_local, wlan_remote;
++};
++
++static inline uint32_t
++sr_u32(const volatile uint32_t *p, uint32_t off)
++{
++	return p[off / 4];
++}
++
++/* All offsets are checked before MMIO. Read only uncached item headers,
++ * never FIFO payloads or modem crash data. A partial set is not a link. */
++static inline int
++sr_inspect(const volatile uint32_t *p, struct sr_link *out)
++{
++	struct sr_link link = {0};
++	*out = link;
++	if (sr_u32(p, SR_TOC) != 0x434f5424 || sr_u32(p, SR_TOC + 4) != 1) return 1;
++	uint32_t count = sr_u32(p, SR_TOC + 8);
++	if (!count || count > 64) return 2;
++	uint32_t base = 0, len = 0;
++	for (uint32_t i = 0; i < count; i++) {
++		uint32_t slot = SR_TOC + 32 + 48 * i;
++		uint32_t hosts = sr_u32(p, slot + 12);
++		if (hosts != 1 && hosts != 0x10000) continue;
++		if (base) return 3;
++		base = sr_u32(p, slot);
++		len = sr_u32(p, slot + 4);
++		if (!base || (base & 3) || base >= SR_TOC || len < 32 || len > SR_TOC - base) return 3;
++		if (sr_u32(p, base) != 0x54525024 || sr_u32(p, base + 4) != hosts ||
++		    sr_u32(p, base + 8) != len) return 4;
++	}
++	if (!base) return 5;
++	uint32_t end = sr_u32(p, base + 12);
++	uint32_t cached = sr_u32(p, base + 16);
++	if (end < 32 || end > cached || cached > len || (end & 3)) return 6;
++	uint32_t steps = 0;
++	for (uint32_t at = 32; at < end;) {
++		if (++steps > 1024 || end - at < 16) return 7;
++		uint32_t tag = sr_u32(p, base + at);
++		uint32_t size = sr_u32(p, base + at + 4);
++		uint32_t pad = sr_u32(p, base + at + 8);
++		uint32_t head = 16 + (pad >> 16);
++		if ((tag & 0xffff) != 0xa5a5 || (head & 3) || (size & 3) ||
++		    head > end - at || size > end - at - head || (pad & 0xffff) >= size) return 8;
++		uint32_t usable = size - (pad & 0xffff);
++		switch (tag >> 16) {
++		case 478: link.descriptor = usable; break;
++		case 479: link.tx = usable; break;
++		case 480: link.rx = usable; break;
++		case 616: link.wlan_local = usable; break;
++		case 617: link.wlan_remote = usable; break;
++		}
++		at += head + size;
++	}
++	if (sr_u32(p, base + 12) != end) return 9;
++	*out = link;
++	return 0;
++}
++#endif

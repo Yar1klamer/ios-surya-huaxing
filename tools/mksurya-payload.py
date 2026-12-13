@@ -19,6 +19,8 @@ if __name__ == '__main__':
                    help='measure SM7150 OSM votes, stream USB serial output and return to Fastboot')
     mode.add_argument('--gpu-bench', type=Path, metavar='FW',
                       help='also submit a scratch write on the Adreno 618 using the pinned firmware directory')
+    mode.add_argument('--radio-bench', action='store_true',
+                      help='check GENI UART and SMEM metadata without starting radios')
     a = p.parse_args()
     kernel = a.kernel.read_bytes()
     if b'SURYA: RAM-disk bring-up; board peripherals withheld' not in kernel:
@@ -26,9 +28,13 @@ if __name__ == '__main__':
     m = mkpayload.parse_macho(kernel)
     if m['cputype'] != 0x100000c or m['cpusub'] != 0:
         raise SystemExit('SURYA requires plain arm64, not arm64e')
-    if (a.cpu_bench or a.gpu_bench) and b'SURYA BENCH: RAM test complete' not in kernel:
+    if (a.cpu_bench or a.gpu_bench or a.radio_bench) and b'SURYA BENCH: RAM test complete' not in kernel:
         p.error('CPU diagnostic requires a SURYA kernel with patch 0112')
     cmd = surya.CPU_BENCH_CMDLINE if a.cpu_bench else surya.CMDLINE
+    if a.radio_bench:
+        if b'SURYA RADIO WLAN: SMEM code=' not in kernel:
+            p.error('radio bench requires patch 0115')
+        cmd = surya.RADIO_BENCH_CMDLINE
     with tempfile.TemporaryDirectory() as work:
         tree_path = a.adt
         if a.gpu_bench:

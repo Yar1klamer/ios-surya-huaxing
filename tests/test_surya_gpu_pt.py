@@ -37,6 +37,9 @@ void corrupt(unsigned i,uint64_t value) {pool[i]=value;}
         subprocess.run(['cc', '-std=c11', '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror',
                         str(p / 'wrap.c'), '-o', str(p / 'pt.so')], check=True)
         cls.lib = ctypes.CDLL(str(p / 'pt.so'))
+        if hasattr(ctypes, 'windll'):
+            import _ctypes
+            cls.addClassCleanup(_ctypes.FreeLibrary, cls.lib._handle)
         for name in ('reset', 'reinit'):
             getattr(cls.lib, name).argtypes = [ctypes.c_uint64] * 4
         cls.lib.map.argtypes = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint]

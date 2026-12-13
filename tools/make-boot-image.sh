@@ -4,7 +4,7 @@
 # Never touches the phone: the result is only for "fastboot boot".
 #
 # Usage: tools/make-boot-image.sh KERNEL PROFILE OUT.img [CPUS]
-#   PROFILE  gui | osm | cpu-bench | gpu-bench | touch | gpu | gpu-zap | gpu-core1..3 | diag    (osm = GUI with CPU clock votes, *-bench = RAM-only test with USB serial,
+#   PROFILE  gui | osm | cpu-bench | gpu-bench | radio-bench | touch | gpu | gpu-zap | gpu-core1..3 | diag    (osm = GUI with CPU clock votes, *-bench = RAM-only test with USB serial,
 #                                                   gpu-zap = gpu + the zap shader handed to TrustZone, gpu-core1..3 = gpu-zap + the 3D core up to stage N, diag = daemon-stderr diagnostic)
 #   CPUS     boot CPU count, default 6 (8 is not stable)
 set -euo pipefail
@@ -29,6 +29,7 @@ case "$PROFILE" in
 	osm)      ARGS=(--osm) ;;
 	cpu-bench) ARGS=(--cpu-bench) ;;
 	gpu-bench) ARGS=(--gpu-bench "$FW") ;;
+	radio-bench) ARGS=(--radio-bench) ;;
 	touch)    ARGS=(--touch-diagnostic) ;;
 	gpu)      ARGS=(--gpu-table-diagnostic) ;;
 	gpu-zap)  ARGS=(--gpu-zap-diagnostic --zap-dir "$FW") ;;

@@ -32,6 +32,9 @@ class StoragePolicyTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        if hasattr(ctypes, 'windll'):
+            import _ctypes
+            _ctypes.FreeLibrary(cls.lib._handle)
         cls.work.cleanup()
 
     def test_probe_all_opcodes_reject_disk_writes(self):

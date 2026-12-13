@@ -22,7 +22,7 @@ class UnixnuVendorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             for name in ('tables','alias','audit','streams'):
                 exe=str(Path(d)/name)
-                linked=[p for p in sources if name!='alias' or not p.endswith('/ArmSmmu4KLive.c')]
+                linked=[p for p in sources if name!='alias' or Path(p).name != 'ArmSmmu4KLive.c']
                 result=subprocess.run(['cc','-std=c11','-O2','-I',str(src),*linked,str(src/f'test_{name}.c'),'-o',exe],capture_output=True,text=True)
                 self.assertEqual(result.returncode,0,result.stderr)
                 result=subprocess.run([exe],check=True,capture_output=True,text=True,timeout=20)

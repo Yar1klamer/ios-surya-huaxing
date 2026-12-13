@@ -26,6 +26,9 @@ int classify(unsigned status) { return sgmu_boot_reply(status); }
         subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-shared',
                         '-fPIC', str(p / 'wrap.c'), '-o', str(p / 'protocol.so')], check=True)
         cls.lib = ctypes.CDLL(str(p / 'protocol.so'))
+        if hasattr(ctypes, 'windll'):
+            import _ctypes
+            cls.addClassCleanup(_ctypes.FreeLibrary, cls.lib._handle)
         cls.lib.classify.argtypes = [ctypes.c_uint32]
 
     def test_stock_request_six_encoding(self):
