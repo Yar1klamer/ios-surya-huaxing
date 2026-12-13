@@ -26,3 +26,37 @@ class BenchConsoleTest(unittest.TestCase):
             self.assertTrue(report(end))
             self.assertTrue(report(cpu))
             self.assertIsNone(report(cpu + end))
+
+    def checked(self, extra, profile, cpus=8):
+        raw = (b'SURYA OSM: online=8 mode=2 bench=1\r\n'
+               b'SURYA BENCH: RAM test complete\n' + extra)
+        with contextlib.redirect_stdout(io.StringIO()):
+            return console['report'](raw, profile, cpus)
+
+    def test_cpu_votes_are_not_implied_by_online_count(self):
+        raw = b'SWEET CPU: 8/8 CPUs initialized, SGI1 verified\n'
+        for cluster in (b'A55', b'A76'):
+            raw += b'SURYA OSM %s: votes=1 target=1248000 kHz row=3\n' % cluster
+            raw += b'SURYA OSM %s[0]: requested row 2 -> 3 (1248000 kHz)\n' % cluster
+            raw += b'SURYA OSM %s: counter delta in ~1 ms = 1000000\n' % cluster
+        self.assertIsNone(self.checked(raw, 'cpu'))
+        self.assertTrue(self.checked(raw, 'cpu', 6))
+        for bad in [raw.replace(b'row=3', b'row=-1'), raw.replace(b'-> 3', b'-> 2'),
+                    raw.replace(b'1000000', b'0'), raw.replace(b'A76', b'A55')]:
+            self.assertTrue(self.checked(bad, 'cpu'))
+
+    def test_gpu_needs_completed_worker_and_valid_readback(self):
+        raw = (b'SURYA CORE: scratch readback=0x6180cafe expected=0x6180cafe\n'
+               b'SURYA CORE: completion=3 stop=0 faults=0/0x0/0/0\r\n'
+               b'SURYA BENCH: GPU diagnostic returned\n')
+        self.assertIsNone(self.checked(raw, 'gpu'))
+        for bad in (b'', raw[:-5], raw.replace(b'0/0x0', b'0/0x1'),
+                    raw.replace(b'0x6180cafe', b'0'), raw + b'panic(cpu 0'):
+            self.assertTrue(self.checked(bad, 'gpu'))
+
+    def test_radio_requires_both_observations(self):
+        raw = (b'SURYA RADIO BT: GENI SE3 protocol=2 fw=0x8 uart=1 status=0\n'
+               b'SURYA RADIO WLAN: SMEM code=0 GLINK descriptor=32 tx=4096 rx=4096 SMP2P=0/0\n')
+        self.assertIsNone(self.checked(raw, 'radio'))
+        for bad in (raw.replace(b'uart=1', b'uart=0'), raw.replace(b'tx=4096', b'tx=0')):
+            self.assertTrue(self.checked(bad, 'radio'))

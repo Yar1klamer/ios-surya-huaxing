@@ -21,6 +21,7 @@ returns 2 when a panic is visible; absence of a panic does not prove boot.
 An undecodable or blank screen returns 3 with --fail-on-panic.
 """
 import argparse, json, os, shutil, socket, struct, subprocess, sys, time, zlib
+from pathlib import Path
 
 FB_BASE, FB_W, FB_H = 0x9c000000, 1080, 2400
 FB_STRIDE = FB_W * 4
@@ -161,7 +162,46 @@ def screen_result(screen, unknown):
     return {'status': status, 'unknown_glyphs': unknown, 'snapshot_only': True}
 
 
-def qmp(sock_path, *cmds, pmemsave=None, process=None):
+LOG_SIZE = 4 << 20  # bsd/dev/sweet_ufs.c, SWEET_LOG_SIZE
+
+
+def console_ranges(payload, symbols, out):
+    """Translate the two uninitialized console objects in this unslid kernel."""
+    virt, _, _, _, _, phys, size = struct.unpack_from('<7Q', payload, 0x10)
+    segments = [struct.unpack_from('<4Q', payload, 0x2a8 + 32 * i)
+                for i in range(struct.unpack_from('<I', payload, 12)[0])]
+    saves = []
+    for symbol, length in [('_sweet_log_total', 8), ('_sweet_log_ring', LOG_SIZE)]:
+        values = [int(line.split()[0], 16) for line in symbols.splitlines()
+                  if line.split()[-1:] == [symbol]]
+        if len(values) != 1:
+            return []
+        va = values[0]
+        if not (virt <= va and va + length <= virt + size and
+                any(lo + initialized <= va and va + length <= lo + span
+                    for lo, span, _, initialized in segments)):
+            raise ValueError(f'{symbol} outside the kernel BSS, check --kernel')
+        saves.append((phys + va - virt, length, f'{out}/{symbol}.raw'))
+    return saves
+
+
+def unwrap_console(total, ring):
+    if total < len(ring):
+        return ring[:total]
+    head = total % len(ring)
+    return ring[head:] + ring[:head]
+
+
+def boot_evidence(log, cpus):
+    return dict(md0='BSD root: md0' in log,
+                pid1='SWEET userspace: init running as PID 1' in log,
+                heartbeats=log.count('SWEET init: still alive'),
+                sgi_verified=f'SWEET CPU: {cpus}/{cpus} CPUs initialized, SGI1 verified' in log,
+                secondary_cpus=[i for i in range(1, cpus)
+                                if f'SWEET CPU: cpu={i} mpidr=0x{i:x} came alive; SGI1 OK' in log])
+
+
+def qmp(sock_path, *cmds, saves=(), process=None):
     """Run QEMU human-monitor commands over QMP (synchronous, unlike the echoing HMP socket)."""
     if process is not None:
         reader, writer = process.stdout, process.stdin
@@ -187,10 +227,10 @@ def qmp(sock_path, *cmds, pmemsave=None, process=None):
         if 'error' in r:
             print(f'qmp {c!r}: {r["error"]}', file=sys.stderr)
         out.append(r.get('return', ''))
-    if pmemsave:	# native QMP: HMP's argument parser chokes on '-' in paths
-        r = call('pmemsave', val=pmemsave[0], size=pmemsave[1], filename=pmemsave[2])
+    for addr, length, filename in saves:
+        r = call('pmemsave', val=addr, size=length, filename=filename)
         if 'error' in r:
-            print(f'qmp pmemsave: {r["error"]}', file=sys.stderr)
+            raise RuntimeError(f'qmp pmemsave: {r["error"]}')
     if process is None:
         reader.close()
         s.close()
@@ -234,6 +274,8 @@ def main():
                     help='number of virtual CPUs (SURYA SMP requires patch 0116)')
     ap.add_argument('--kernel', help='matching unstripped kernel, for exact framebuffer text decoding (uses llvm-nm)')
     ap.add_argument('--fail-on-panic', action='store_true', help='exit 2 for a visible panic, 3 for incomplete/blank decoding; requires --kernel')
+    ap.add_argument('--require-init', action='store_true',
+                    help='require RAM PID 1, a heartbeat and all secondary CPU acknowledgments')
     ap.add_argument('--live-serial', action='store_true', help='stream serial console output to stdout in real time')
     ap.add_argument('--check-env', action='store_true', help='check QEMU installation and dependencies without running a payload')
     a = ap.parse_args()
@@ -249,6 +291,8 @@ def main():
     if not a.payload or not a.outdir:
         ap.error('payload and outdir are required unless --check-env is specified')
 
+    if a.require_init:
+        a.fail_on_panic = True
     if a.fail_on_panic and not a.kernel:
         ap.error('--fail-on-panic requires --kernel')
 
@@ -280,6 +324,9 @@ def main():
         font = payload_data(payload, fonts[0], 256 * 16)
     os.makedirs(a.outdir, exist_ok=True)
     out = os.path.abspath(a.outdir).replace(os.sep, '/')
+    log_saves = console_ranges(payload, symbols, out) if font is not None else []
+    if a.require_init and not log_saves:
+        ap.error('--require-init needs the SWEET kernel console symbols')
 
     phys_base, img, ba_pa, entry_pa = build_image(payload)
     open(f'{out}/ram.bin', 'wb').write(img)
@@ -332,7 +379,7 @@ def main():
         result = {'status': 'qemu_exited', 'qemu_returncode': p.returncode}
         if p.poll() is None:
             _, regs, *extra = qmp(mon, 'stop', 'info registers', *a.hmp,
-                                  pmemsave=(FB_BASE, FB_STRIDE * FB_H, f'{out}/fb.raw'),
+                                  saves=[(FB_BASE, FB_STRIDE * FB_H, f'{out}/fb.raw'), *log_saves],
                                   process=p if pipes else None)
             open(f'{out}/regs.txt', 'w').write(regs + ''.join(f'\n(qemu) {c}\n{r}' for c, r in zip(a.hmp, extra)))
             p.kill()
@@ -344,6 +391,17 @@ def main():
                 screen, unknown = decode_screen(raw, font)
                 open(f'{out}/fb.txt', 'w').write(screen)
                 result = screen_result(screen, unknown)
+                if log_saves:
+                    counter, ring = [Path(s[2]) for s in log_saves]
+                    total = struct.unpack('<Q', counter.read_bytes())[0]
+                    log = unwrap_console(total, ring.read_bytes()).decode('utf-8', 'replace')
+                    counter.unlink()
+                    ring.unlink()
+                    Path(out, 'console.txt').write_bytes(log.encode('utf-8'))
+                    result.update(console_bytes=total, console_wrapped=total > LOG_SIZE,
+                                  cpus=a.smp, **boot_evidence(log, a.smp))
+                    if screen_result(log, 0)['status'] == 'panic':
+                        result['status'] = 'panic'
             os.unlink(f'{out}/fb.raw')
         else:
             print(f'qemu exited early: {p.returncode}', file=sys.stderr)
@@ -357,6 +415,10 @@ def main():
             return 3
         if result['status'] == 'qemu_exited':
             return 1
+        if a.require_init and not (result['md0'] and result['pid1'] and result['heartbeats']
+                                   and (a.smp == 1 or (result['sgi_verified'] and
+                                        len(result['secondary_cpus']) == a.smp - 1))):
+            return 4
         return 0
 
     except KeyboardInterrupt:
