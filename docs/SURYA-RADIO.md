@@ -42,6 +42,31 @@ then drops only its added votes. It checks the SMEM partition and records
 the sizes of GLINK and SMP2P metadata. Zero sizes mean the corresponding
 uncached items were absent. Even a complete set does not establish a live link.
 
+## Transport code on the host
+
+The freestanding C implementation in `xnu/wcn3990/transport.c` can be linked
+into the eventual UART and QRTR drivers. It is currently tested separately
+from the boot kernel. It sends nothing to hardware.
+
+The HCI reader consumes exactly one WCN3990 version event, even when split
+across FIFO reads. Process command completion separately. Validate both
+firmware files with `tools/surya_radio.py` before using the fragment encoder.
+It frames up to 243 bytes per command. The controller's acknowledgment mode,
+flow control and baud changes still belong to the UART driver.
+
+The Wi-Fi state machine starts at registration with a connected WLFW v1
+service. It checks transaction IDs, TLV lengths and the granted MSA regions.
+It stops at SR_CHECK_REGIONS until the platform driver has set up those
+regions. A real port must handle modem restart, timeouts and platform
+permissions before continuing. The next requests consume the MSA ready
+indication and the board ID in the capability reply. No board file is
+selected automatically. A running firmware is reported separately.
+
+Run `python -m unittest discover -s tests -p test_wcn3990.py -v` with a
+host C compiler and Clang. When the three local Bluetooth files are present
+the test repeats with the captured response and both actual files. WLFW
+responses in these tests are synthetic.
+
 ## Remaining work
 
 Bluetooth needs driver-managed rail power, pin control and UART transport in
@@ -58,4 +83,6 @@ demonstrated.
 - [Linux QCA HCI version format](https://github.com/torvalds/linux/blob/master/drivers/bluetooth/btqca.c)
 - [Linux shared-memory format](https://github.com/torvalds/linux/blob/master/drivers/soc/qcom/smem.c)
 - [ath10k WLFW handshake](https://github.com/torvalds/linux/blob/master/drivers/net/wireless/ath/ath10k/qmi.c)
+- [WLFW message definitions](https://github.com/torvalds/linux/blob/master/drivers/net/wireless/ath/ath10k/qmi_wlfw_v01.c)
+- [HCI patch opcodes and segment limit](https://github.com/torvalds/linux/blob/master/drivers/bluetooth/btqca.h)
 - [HakiOS device-specific driver and transport observations](https://github.com/yavuzhanozyer/hakios-xnu-kernel/blob/main/devices/surya/drivers/wifi/hakios.wcn3990.c)
