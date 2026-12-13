@@ -18,6 +18,8 @@ CMDLINE = ('debug=0xc serial=3 cpus=1 keepsyms=1 -enable_kprintf_spam '
            '-noprogress rd=md0 sweettouch=0 sweetkeys=0 sweetusb=0 '
            'sweetbattery=0 sweetlog=0 ufsrw=0 rootrw=0')
 CPU_BENCH_CMDLINE = CMDLINE.replace('sweetusb=0', 'sweetusb=3') + ' suryabench=1 suryaosm=2'
+GPU_BENCH_CMDLINE = CPU_BENCH_CMDLINE + ' suryagpummu=1 suryazap=1 suryacore=3'
+GMU_SHA256 = '9ef10b2b179054fb57af25008e29feb24300c2eaaeabf907bd741786bbacbf2e'
 APPLE_CMDLINE = ('debug=0xc serial=3 cpus=1 keepsyms=1 -enable_kprintf_spam '
                  '-noprogress rd=ufsroot0 ufsroot=userdata unentitled_ios_sim_launch=1 '
                  'ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 '
@@ -188,7 +190,7 @@ def validate_payload(blob):
                             APPLE_OSM_CMDLINE, APPLE_TOUCH_CMDLINE, APPLE_GPU_PT_CMDLINE,
                             APPLE_GPU_ZAP_CMDLINE) + APPLE_GPU_CORE_CMDLINES
     else:
-        allowed_cmdlines = (CMDLINE, CPU_BENCH_CMDLINE)
+        allowed_cmdlines = (CMDLINE, CPU_BENCH_CMDLINE, GPU_BENCH_CMDLINE)
     # Only the cpus=N value may differ, and it must match the ADT's CPU nodes.
     m_cpus = re.search(r'\bcpus=(\d+)', cmd)
     if m_cpus is None or with_cpus(cmd, 1) not in allowed_cmdlines:
@@ -199,6 +201,12 @@ def validate_payload(blob):
     if 'suryabench=1' in cmd and ufs_nodes:
         raise ValueError('the RAM diagnostic requires a tree without storage')
     touch_chosen = child(root, 'chosen')
+    gpu_bench = not apple_root and with_cpus(cmd, 1) == GPU_BENCH_CMDLINE
+    gmu = touch_chosen.prop('surya-gmu-firmware')
+    if gpu_bench and (gmu is None or hashlib.sha256(gmu).hexdigest() != GMU_SHA256):
+        raise ValueError('GPU bench requires the pinned Adreno 618 GMU firmware')
+    if not apple_root and not gpu_bench and gmu is not None:
+        raise ValueError('GMU firmware is only allowed in the GPU bench or Apple root')
     firmware = touch_chosen.prop('surya-touch-firmware')
     if firmware is not None:
         import surya_touch_firmware
@@ -211,8 +219,8 @@ def validate_payload(blob):
     zap_code = touch_chosen.prop('surya-zap-code')
     if zap_mdt is not None or zap_code is not None:
         import surya_zap_firmware
-        if not apple_root or 'suryazap=1' not in cmd or zap_mdt is None or zap_code is None:
-            raise ValueError('zap shader requires the explicit GPU zap root profile and both images')
+        if not (apple_root or gpu_bench) or 'suryazap=1' not in cmd or zap_mdt is None or zap_code is None:
+            raise ValueError('zap shader requires an explicit GPU profile and both images')
         surya_zap_firmware.validate(zap_mdt, zap_code)
     elif 'suryazap=1' in cmd:
         raise ValueError('the GPU zap profile needs the pinned zap shader images')
@@ -221,7 +229,7 @@ def validate_payload(blob):
     core_stage = int(m_core.group(1)) if m_core else 0
     if sqe is not None:
         import surya_sqe_firmware
-        if not apple_root or core_stage < 2:
+        if not (apple_root or gpu_bench) or core_stage < 2:
             raise ValueError('the SQE microcode belongs to the 3D core profile, stage 2 and later')
         surya_sqe_firmware.validate(sqe)
     elif core_stage >= 2:

@@ -1,0 +1,493 @@
+diff --git a/bsd/dev/surya_gpu_core.c b/bsd/dev/surya_gpu_core.c
+index fe30bb6..cc739a8 100644
+--- a/bsd/dev/surya_gpu_core.c
++++ b/bsd/dev/surya_gpu_core.c
+@@ -58,7 +58,7 @@ static const struct reg stage1_regs[] = {
+ 	{ "TPL1_ADDR_MODE_CNTL", 0x2d804, 1, false },
+ 	{ "RBBM_SECVID_TSB_ADDR_MODE_CNTL", 0x3e040, 1, false },
+ 	/* bus QoS, performance counter masks, the UCHE */
+-	{ "RBBM_VBIF_CLIENT_QOS_CNTL", 0x40, 3, false },
++	{ "RBBM_GBIF_CLIENT_QOS_CNTL", 0x44, 3, false },
+ 	{ "RBBM_PERFCTR_GPU_BUSY_MASKED", 0x142c, 0xffffffffull, false },
+ 	{ "UCHE_WRITE_RANGE_MAX", 0x3814, UCHE_TRAP_BASE_VALUE + 0xfc0, true },
+ 	{ "UCHE_TRAP_BASE", 0x3824, UCHE_TRAP_BASE_VALUE, true },
+@@ -142,7 +142,7 @@ stage1(vm_offset_t gpu, struct surya_gpu_core_report *r)
+  * context bank 0 of the GPU's SMMU is programmed with tables that map that memory, stream 0 (the DT's "0x0 0x401": the user
+  * context, matching ids 0, 1, 0x400 and 0x401) is attached to it, the CP is given the addresses and started (CP_SQE_CNTL),
+  * and CP_ME_INIT is sent. Success here is the ring's read pointer reaching its write pointer with no SMMU fault.
+- * Left out: the zap shader (G3c: Linux loads it after this and then leaves secure mode with CP_SET_SECURE_MODE).
++ * The caller requires the authenticated zap shader. Stage 3 additionally checks a private scratch write.
+  */
+ #define G3_IOVA         0x10000000ull   /* where the GPU sees the buffer: below 4 GiB, clear of the GMEM window at 1 MiB */
+ #define G3_BYTES        0x20000u        /* 128 KiB: microcode, ring, scratch */
+@@ -212,55 +212,6 @@ smmu_r(vm_offset_t base, uint32_t off)
+ 	return *(volatile uint32_t *)(base + off);
+ }
+ 
+-/*
+- * Run only when no SMR shape was taken: the experiments that tell the possible reasons apart, on group 0 and with the group put
+- * back as found (S2CR fault, SMR invalid). The hypotheses, each with the experiment that decides it:
+- *   - a valid entry needs its S2CR in some state         -> A (S2CR left at FAULT) and B (SMR first, then S2CR)
+- *   - the write lands late                               -> C (read again after 100 us and 5 ms)
+- *   - the width of the id is what is refused             -> D (valid with all 15 id bits) against the exact-id shapes already tried
+- *   - the secure world owns the group                    -> none of A..D sticks, and the global registers below say who is configured
+- * Nothing here reaches the GPU: no stream is attached by these writes.
+- */
+-static void
+-smr_dive(vm_offset_t smmu, struct surya_gpu_core_report *r)
+-{
+-	const uint32_t valid = 1u << 31;
+-	const uint32_t smr = 0x800, s2cr = 0xc00;
+-
+-	printf("SURYA CORE: SMMU experiments on group 0: valid bit against S2CR state, order, delay and id width\n");
+-	delay(20000);
+-	smmu_w(smmu, s2cr, 0x20000);                    /* A: S2CR at FAULT, the state it was found in */
+-	smmu_w(smmu, smr, valid);
+-	r->dive_fault_valid = smmu_r(smmu, smr);
+-	smmu_w(smmu, smr, 0);
+-	smmu_w(smmu, smr, valid);                       /* B: SMR first, then S2CR translate */
+-	smmu_w(smmu, s2cr, 0);
+-	r->dive_smr_first = smmu_r(smmu, smr);
+-	smmu_w(smmu, smr, 0);
+-	smmu_w(smmu, s2cr, 0);                          /* C: S2CR translate, valid-only, read late */
+-	smmu_w(smmu, smr, valid);
+-	r->dive_late[0] = smmu_r(smmu, smr);
+-	delay(100);
+-	r->dive_late[1] = smmu_r(smmu, smr);
+-	delay(5000);
+-	r->dive_late[2] = smmu_r(smmu, smr);
+-	smmu_w(smmu, smr, 0);
+-	smmu_w(smmu, smr, valid | 0x7fffu);             /* D: valid with every id bit the field holds */
+-	r->dive_wide = smmu_r(smmu, smr);
+-	smmu_w(smmu, smr, 0);
+-	smmu_w(smmu, s2cr, 0x10000);                    /* E: does S2CR take another type (bypass)? */
+-	r->dive_bypass = smmu_r(smmu, s2cr);
+-	smmu_w(smmu, s2cr, 0x20000);                    /* group 0 as found */
+-	smmu_w(smmu, smr, 0);
+-	r->glob_scr0 = smmu_r(smmu, 0x0);
+-	r->glob_scr1 = smmu_r(smmu, 0x4);
+-	r->glob_scr2 = smmu_r(smmu, 0x8);
+-	r->glob_sacr = smmu_r(smmu, 0x10);
+-	r->glob_id7 = smmu_r(smmu, 0x3c);
+-	r->glob_gfar = smmu_r(smmu, 0x40) | ((uint64_t)smmu_r(smmu, 0x44) << 32);
+-	r->gfsynr0 = smmu_r(smmu, 0x50);
+-	r->gfsr_after = smmu_r(smmu, 0x48);
+-}
+ 
+ static void
+ stage2(vm_offset_t gpu, const struct surya_unixnu_smmu_report *u, struct surya_gpu_core_report *r)
+@@ -313,8 +264,18 @@ stage2(vm_offset_t gpu, const struct surya_unixnu_smmu_report *u, struct surya_g
+ 	ring[n++] = 0;                  /* no workarounds */
+ 	ring[n++] = 0;
+ 	ring[n++] = 0;
+-	ring[n++] = pkt7(0x66, 1);      /* CP_SET_SECURE_MODE: leave secure mode, the zap shader being authenticated (Linux, KGSL) */
++	const unsigned init_end = n;
++	ring[n++] = pkt7(0x66, 1);      /* CP_SET_SECURE_MODE only after CP_ME_INIT retires */
+ 	ring[n++] = 0;
++	const unsigned mode_end = n;
++	const uint32_t marker = 0x6180cafeu;
++	const uint64_t dest = G3_IOVA + G3_SCRATCH_OFF + 64;
++	if (r->stage == 3) {
++		ring[n++] = pkt7(0x3d, 3);    /* CP_MEM_WRITE into our own scratch page */
++		ring[n++] = (uint32_t)dest;
++		ring[n++] = (uint32_t)(dest >> 32);
++		ring[n++] = marker;
++	}
+ 	/* the fourth member is the explicit budget of 4 KiB leaf pages to map (not table pages): the whole buffer */
+ 	/*
+ 	 * The 0105 run: the CP started and the SMMU context took a translation fault at address 0 (FSR 0x40000402, FAR 0), which
+@@ -323,15 +284,18 @@ stage2(vm_offset_t gpu, const struct surya_unixnu_smmu_report *u, struct surya_g
+ 	 */
+ 	const uint64_t buf_cpa = ptoa_64(cpn);
+ 	ArmSmmu4KConfig config = {39, 36, tables_pa, (CATCH_BYTES + G3_BYTES) / 4096};
+-	ArmSmmu4KRange ranges[2] = {
++	ArmSmmu4KRange ranges[] = {
+ 		{0, buf_cpa, CATCH_BYTES, ArmSmmu4KRead | ArmSmmu4KWrite, 0, 2},
+-		{G3_IOVA, buf_pa, G3_BYTES, ArmSmmu4KRead | ArmSmmu4KWrite, 0, 2},
++		{G3_IOVA, buf_pa, G3_RING_OFF, ArmSmmu4KRead | ArmSmmu4KExecute, 0, 2},
++		{G3_IOVA + G3_RING_OFF, buf_pa + G3_RING_OFF, G3_RING_BYTES, ArmSmmu4KRead, 0, 2},
++		{G3_IOVA + G3_SCRATCH_OFF, buf_pa + G3_SCRATCH_OFF, 4096, ArmSmmu4KRead | ArmSmmu4KWrite, 0, 2},
+ 	};
+ 	for (unsigned i = 0; i < CATCH_BYTES / 4; i++) {
+ 		((volatile uint32_t *)catch_buf)[i] = CATCH_PATTERN;
+ 	}
+ 	ArmSmmu4KResult built = {0};
+-	ArmSmmu4KStatus built_status = ArmSmmu4KBuild(&config, ranges, 2, (uint64_t *)tables, 4, &built);
++	ArmSmmu4KStatus built_status = ArmSmmu4KBuild(&config, ranges, sizeof(ranges) / sizeof(ranges[0]),
++	    (uint64_t *)tables, 4, &built);
+ 	if (built_status != ArmSmmu4KSuccess) {
+ 		r->s2_stop = 4;
+ 		r->s2_code = (int)built_status;
+@@ -368,12 +332,7 @@ stage2(vm_offset_t gpu, const struct surya_unixnu_smmu_report *u, struct surya_g
+ 
+ 	r->cb_sctlr = *(volatile uint32_t *)(smmu + u->cb_offset);      /* the bank as the library left it */
+ 
+-	/*
+-	 * Stream 0 to that context. The match registers have only as many id and mask bits as the hardware implements (this
+-	 * SMMU's ID0 says 3 stream-id bits and 5 groups), so, as arm_smmu_device_cfg_probe does, first learn the widths with the
+-	 * valid bit clear (no effect on matching), then write the DT's "0x0 0x401" cut to them: S2CR as translate-to-bank-0
+-	 * first, then the match register, and read both back.
+-	 */
++	/* Record the boot state before attaching SID 0. */
+ 	unsigned slots = u->id0 & 0xffu;
+ 	if (slots > SURYA_CORE_SLOTS) {
+ 		slots = SURYA_CORE_SLOTS;
+@@ -384,108 +343,25 @@ stage2(vm_offset_t gpu, const struct surya_unixnu_smmu_report *u, struct surya_g
+ 	}
+ 	r->scr1 = *(volatile uint32_t *)(smmu + 0x4);
+ 	r->gfsr = *(volatile uint32_t *)(smmu + 0x48);
+-	*(volatile uint32_t *)(smmu + 0x800) = 0x7fffu;                                 /* all id bits, valid clear */
+-	__asm__ volatile("dsb osh" ::: "memory");
+-	r->smr_idmask = *(volatile uint32_t *)(smmu + 0x800) & 0x7fffu;
+-	*(volatile uint32_t *)(smmu + 0x800) = 0x7fffu << 16;                           /* all mask bits, valid clear */
+-	__asm__ volatile("dsb osh" ::: "memory");
+-	r->smr_maskmask = (*(volatile uint32_t *)(smmu + 0x800) >> 16) & 0x7fffu;
+-	*(volatile uint32_t *)(smmu + 0x800) = 0;
+-	__asm__ volatile("dsb osh" ::: "memory");
+-	/*
+-	 * The hardware ignored the DT's own value (valid, mask 0x401, id 0): writes of ID/MASK bits with the valid bit clear stick
+-	 * (the probe above reads all 15 bits back) but making an entry valid with a mask that reaches bit 10 is dropped. ID0.NUMSIDB
+-	 * (bits 12:9) says how many stream-id bits the SMMU really compares here: 3. So the match is cut to those bits (the user
+-	 * context's ids 0 and 1), and a few shapes are tried in turn, each read back, until one holds.
+-	 */
+-	const unsigned numsidb = (u->id0 >> 9) & 0xfu;
+-	const uint32_t sid_mask = (1u << numsidb) - 1u;
+-	const uint32_t sid = (uint32_t)SURYA_DT_USER_SID;
+-	const uint32_t shapes[3] = {
+-		(1u << 31) | ((0x401u & sid_mask) << 16) | (sid & sid_mask),    /* the DT's match cut to the compared bits */
+-		(1u << 31) | (sid & sid_mask),                                  /* the exact id, no mask */
+-		(1u << 31) | (0x401u << 16) | sid,                              /* the DT's own, as 0103 wrote it */
+-	};
+-	const unsigned slot_list[3] = { 0, 1, 4 };
+-	r->numsidb = numsidb;
++	/* The diagnostic needs exactly SID 0. No wildcard matches or unrelated streams. */
++	r->numsidb = (u->id0 >> 9) & 0xfu;
+ 	r->attach_slot = -1;
+-	printf("SURYA CORE: attaching stream 0 to context bank 0: NUMSIDB %u, trying SMR shapes %#x %#x %#x\n", numsidb, shapes[0],
+-	    shapes[1], shapes[2]);
+-	delay(20000);
+-	for (unsigned si = 0; si < 3 && r->attach_slot < 0; si++) {
+-		const unsigned slot = slot_list[si];
+-		if (slot >= slots) {
+-			continue;
+-		}
+-		for (unsigned sh = 0; sh < (si == 0 ? 3u : 2u) && r->attach_slot < 0; sh++) {
+-			*(volatile uint32_t *)(smmu + 0xc00 + 4 * slot) = 0;                    /* TYPE translate, CBNDX 0 */
+-			__asm__ volatile("dsb osh" ::: "memory");
+-			*(volatile uint32_t *)(smmu + 0x800 + 4 * slot) = shapes[sh];
+-			__asm__ volatile("dsb osh" ::: "memory");
+-			uint32_t s2 = *(volatile uint32_t *)(smmu + 0xc00 + 4 * slot);
+-			uint32_t smr = *(volatile uint32_t *)(smmu + 0x800 + 4 * slot);
+-			if (r->ntries < SURYA_CORE_TRIES) {
+-				r->tries[r->ntries].slot = slot;
+-				r->tries[r->ntries].wrote = shapes[sh];
+-				r->tries[r->ntries].read = smr;
+-				r->tries[r->ntries].s2cr = s2;
+-				r->ntries++;
+-			}
+-			if (s2 == 0 && smr == shapes[sh]) {
+-				r->attach_slot = (int)slot;
+-				r->smr_want = shapes[sh];
+-				r->smr0 = smr;
+-				r->s2cr0 = s2;
+-			} else {
+-				*(volatile uint32_t *)(smmu + 0x800 + 4 * slot) = 0;            /* not taken: leave the entry invalid */
+-				__asm__ volatile("dsb osh" ::: "memory");
+-			}
+-		}
+-	}
+-	r->gfsr_after = *(volatile uint32_t *)(smmu + 0x48);
+-	r->gfsynr0 = *(volatile uint32_t *)(smmu + 0x50);
+-	if (r->attach_slot < 0) {
+-		smr_dive(smmu, r);
+-		r->dived = true;
+-		r->smr0 = *(volatile uint32_t *)(smmu + 0x800);
+-		r->s2cr0 = *(volatile uint32_t *)(smmu + 0xc00);
++	r->smr_want = (1u << 31) | SURYA_DT_USER_SID;
++	if (!slots || (r->smr_init[0] & (1u << 31)) || r->gfsr) {
+ 		r->s2_stop = 7;
+ 		return;
+ 	}
+-
+-	/* the DT's "0x0 0x401" also covers ids 1, 0x400 and 0x401, and a mask is dropped here: attach those with exact entries on
+-	 * other groups, so no stream of the GPU's user context is left unmatched (an unmatched stream is a bus error) */
+-	{
+-		const uint32_t more[3] = { 1u, 0x400u, 0x401u };
+-		unsigned next = 0, took = 0;
+-		for (unsigned m = 0; m < 3; m++) {
+-			while (next < slots && (int)next == r->attach_slot) {
+-				next++;
+-			}
+-			if (next >= slots) {
+-				break;
+-			}
+-			const uint32_t want = (1u << 31) | more[m];
+-			*(volatile uint32_t *)(smmu + 0xc00 + 4 * next) = 0;
+-			__asm__ volatile("dsb osh" ::: "memory");
+-			*(volatile uint32_t *)(smmu + 0x800 + 4 * next) = want;
+-			__asm__ volatile("dsb osh" ::: "memory");
+-			const uint32_t s2 = *(volatile uint32_t *)(smmu + 0xc00 + 4 * next);
+-			const uint32_t smr = *(volatile uint32_t *)(smmu + 0x800 + 4 * next);
+-			r->extra[m].id = more[m];
+-			r->extra[m].smr = smr;
+-			r->extra[m].s2cr = s2;
+-			if (s2 == 0 && smr == want) {
+-				took++;
+-				next++;
+-			} else {
+-				*(volatile uint32_t *)(smmu + 0x800 + 4 * next) = 0;
+-				__asm__ volatile("dsb osh" ::: "memory");
+-			}
+-		}
+-		r->extra_took = took;
+-		delay(20000);
++	smmu_w(smmu, 0xc00, 0);
++	smmu_w(smmu, 0x800, r->smr_want);
++	r->smr0 = smmu_r(smmu, 0x800);
++	r->s2cr0 = smmu_r(smmu, 0xc00);
++	r->gfsr_after = smmu_r(smmu, 0x48);
++	r->gfsynr0 = smmu_r(smmu, 0x50);
++	if (r->smr0 != r->smr_want || r->s2cr0 || r->gfsr_after) {
++		r->s2_stop = 7;
++		return;
+ 	}
++	r->attach_slot = 0;
+ 
+ 	/* the command processor: addresses, then start, then CP_ME_INIT */
+ 	printf("SURYA CORE: giving the CP the microcode at %#llx and the ring at %#llx\n", G3_IOVA + G3_SQE_OFF,
+@@ -495,34 +371,56 @@ stage2(vm_offset_t gpu, const struct surya_unixnu_smmu_report *u, struct surya_g
+ 	core_wr64(gpu, CP_RB_BASE, G3_IOVA + G3_RING_OFF);
+ 	core_wr64(gpu, CP_RB_RPTR_ADDR, G3_IOVA + G3_SCRATCH_OFF);      /* where the CP may write its read pointer: a mapped page */
+ 	core_wr(gpu, CP_RB_CNTL, RB_CNTL_VALUE);
+-	printf("SURYA CORE: starting the command processor (CP_SQE_CNTL)\n");
+-	delay(20000);
+-	core_wr(gpu, CP_SQE_CNTL, 1);
+-	printf("SURYA CORE: CP_SQE_CNTL written; waiting 5 ms\n");
+-	delay(5000);            /* before any command: does the CP touch memory at start-up alone? */
+-	printf("SURYA CORE: reading the SMMU fault registers\n");
+-	delay(20000);
+-	r->fsr_start = *(volatile uint32_t *)(smmu + u->cb_offset + 0x58);
+-	r->far_start = *(volatile uint32_t *)(smmu + u->cb_offset + 0x60) |
+-	    ((uint64_t)*(volatile uint32_t *)(smmu + u->cb_offset + 0x64) << 32);
+-	printf("SURYA CORE: reading RBBM_STATUS (FSR %#x)\n", r->fsr_start);
+-	delay(20000);
++	r->fsr_start = smmu_r(smmu, u->cb_offset + 0x58);
++	r->far_start = smmu_r(smmu, u->cb_offset + 0x60) | ((uint64_t)smmu_r(smmu, u->cb_offset + 0x64) << 32);
+ 	r->status_start = core_rd(gpu, RBBM_STATUS);
+-	printf("SURYA CORE: RBBM_STATUS %#x\n", r->status_start);
+ 	r->pre_cp_int = core_rd(gpu, CP_INTERRUPT_STATUS);
+ 	r->pre_hw_fault = core_rd(gpu, CP_HW_FAULT);
+ 	r->pre_int0 = core_rd(gpu, RBBM_INT_0_STATUS);
+-	printf("SURYA CORE: before any command CP_INT %#x HW_FAULT %#x INT0 %#x\n", r->pre_cp_int, r->pre_hw_fault, r->pre_int0);
+-	delay(20000);
+-	printf("SURYA CORE: CP_ME_INIT: write pointer to %u\n", n);
+-	delay(20000);
+-	core_wr(gpu, CP_RB_WPTR, n);
+-	for (unsigned i = 0; i < 100; i++) {
+-		delay(2000);
+-		r->rptr = core_rd(gpu, CP_RB_RPTR);
+-		if (r->rptr == n) {
++	if (r->fsr_start || r->pre_cp_int || r->pre_hw_fault ||
++	    core_rd(gpu, CP_RB_BASE) != (uint32_t)(G3_IOVA + G3_RING_OFF) ||
++	    core_rd(gpu, CP_RB_BASE + 4) != (uint32_t)((G3_IOVA + G3_RING_OFF) >> 32) ||
++	    core_rd(gpu, CP_SQE_INSTR_BASE) != (uint32_t)G3_IOVA ||
++	    core_rd(gpu, CP_SQE_INSTR_BASE + 4) != (uint32_t)(G3_IOVA >> 32) ||
++	    core_rd(gpu, CP_RB_CNTL) != RB_CNTL_VALUE) {
++		r->s2_stop = 8;
++		return;
++	}
++	const unsigned ends[] = { init_end, mode_end, n };
++	const unsigned phases = r->stage == 3 ? 3 : 2;
++	core_wr(gpu, CP_SQE_CNTL, 1);
++	for (unsigned phase = 0; phase < phases; phase++) {
++		unsigned end = ends[phase];
++		core_wr(gpu, CP_RB_WPTR, end);
++		bool retired = false;
++		for (unsigned i = 0; i < 2000; i++) {
++			delay(100);
++			r->rptr = core_rd(gpu, CP_RB_RPTR);
++			if (smmu_r(smmu, u->cb_offset + 0x58) || smmu_r(smmu, 0x48) ||
++			    core_rd(gpu, CP_HW_FAULT) || core_rd(gpu, CP_INTERRUPT_STATUS)) break;
++			if (r->rptr == end && core_rd(gpu, CP_RB_WPTR) == end) {
++				retired = true;
++				break;
++			}
++		}
++		printf("SURYA CORE: phase %u rptr=%u target=%u retired=%u\n", phase, r->rptr, end, (unsigned)retired);
++		if (!retired) {
++			r->s2_stop = 9 + phase;
+ 			break;
+ 		}
++		if (phase == 1) r->done = 2;
++	}
++	if (!r->s2_stop && r->stage == 3) {
++		uintptr_t addr = buf + G3_SCRATCH_OFF + 64;
++		uint32_t value = 0;
++		for (unsigned i = 0; i < 1000; i++) {
++			__asm__ volatile("dc civac, %0; dsb sy" : : "r"(addr) : "memory");
++			value = *(volatile uint32_t *)addr;
++			if (value == marker) break;
++			delay(10);
++		}
++		printf("SURYA CORE: scratch readback=%#x expected=%#x\n", value, marker);
++		if (value != marker) r->s2_stop = 12;
+ 	}
+ 	r->wptr = core_rd(gpu, CP_RB_WPTR);
+ 	r->status_cp = core_rd(gpu, RBBM_STATUS);
+@@ -574,9 +472,11 @@ surya_gpu_core_run(vm_offset_t gpu, unsigned stage, const struct surya_unixnu_sm
+ 	}
+ 	if (stage >= 2) {
+ 		stage2(gpu, u, r);
+-		if (!r->s2_stop) {
+-			r->done = 2;
+-		}
++		if (!r->s2_stop && (r->hw_fault || r->cp_int || r->cb_fsr || r->gfsr_end || r->catch_hits ||
++		    r->rptr != r->wptr || !r->wptr)) r->s2_stop = 13;
++		if (!r->s2_stop) r->done = stage;
++		printf("SURYA CORE: completion=%u stop=%d faults=%#x/%#x/%#x/%#x\n",
++		    r->done, r->s2_stop, r->hw_fault, r->cp_int, r->cb_fsr, r->gfsr_end);
+ 	}
+ 	r->status_after = core_rd(gpu, 0x840);
+ 	printf("SURYA CORE: stage %u done; RBBM_STATUS=%#x\n", r->done, r->status_after);
+diff --git a/bsd/dev/surya_gpu_core.h b/bsd/dev/surya_gpu_core.h
+index fb5bada..79650a2 100644
+--- a/bsd/dev/surya_gpu_core.h
++++ b/bsd/dev/surya_gpu_core.h
+@@ -33,32 +33,21 @@ struct surya_gpu_core_report {
+ 	uint32_t cb_sctlr, cb_fsr;      /* SMMU context bank 0 afterwards */
+ 	uint64_t cb_far;
+ 	uint32_t smr0, s2cr0;           /* stream 0 as attached */
+-	uint32_t smr_idmask, smr_maskmask, smr_want;    /* the match register's implemented id and mask bits; what was written */
++	uint32_t smr_want;
+ 	uint32_t scr1, gfsr;            /* SMMU global state when stage 2 looked */
+ 	uint32_t numsidb;               /* stream-id bits the SMMU compares (ID0 bits 12:9) */
+ 	uint32_t gfsr_after, gfsynr0;   /* global fault status and syndrome after the attempts: a blocked write may be recorded there */
+ 	int      attach_slot;           /* the match group that took stream 0, or -1 */
+-	unsigned ntries;                /* the SMR shapes tried, in order, and what each read back */
+-	struct { uint32_t slot, wrote, read, s2cr; } tries[SURYA_CORE_TRIES];
+-	/* 0106: the SMMU state 5 ms after the CP start (before any command), the fault syndrome, what landed in the catch page at IOVA 0 */
+ 	uint32_t fsr_start, status_start;
+ 	uint64_t far_start;
+ 	uint32_t cb_fsynr0, cb_fsynr1, gfsr_end, scratch0;
+ 	unsigned catch_hits;            /* dwords of the catch page that changed from the pattern */
+ 	uint32_t catch_off[SURYA_CORE_CATCH], catch_val[SURYA_CORE_CATCH];
+-	/* the experiments run when no shape was taken (smr_dive in surya_gpu_core.c) */
+-	bool     dived;
+-	uint32_t dive_fault_valid, dive_smr_first, dive_late[3], dive_wide, dive_bypass;
+-	uint32_t glob_scr0, glob_scr1, glob_scr2, glob_sacr, glob_id7;
+-	uint64_t glob_gfar;
+ 	uint32_t smr_init[SURYA_CORE_SLOTS], s2cr_init[SURYA_CORE_SLOTS];       /* the groups before anything was written */
+ 	uint32_t rptr, wptr;            /* the ring after CP_ME_INIT */
+ 	uint32_t status_cp, int0, hw_fault, cp_int;
+ 	uint32_t sqe_word0, sqe_word1;  /* first words of the microcode as the GPU-visible buffer holds them */
+-	/* 0109: the CP's error state 5 ms after the start, before the ring is fed; the extra user streams as attached */
+ 	uint32_t pre_cp_int, pre_hw_fault, pre_int0;
+-	unsigned extra_took;
+-	struct { uint32_t id, smr, s2cr; } extra[3];
+ };
+ 
+ struct surya_unixnu_smmu_report;
+diff --git a/bsd/dev/surya_gpu_pt.c b/bsd/dev/surya_gpu_pt.c
+index f0ae131..74842e6 100644
+--- a/bsd/dev/surya_gpu_pt.c
++++ b/bsd/dev/surya_gpu_pt.c
+@@ -431,7 +431,8 @@ surya_gpu_pt_diagnostic(void)
+     struct surya_gpu_core_report core = {0};
+     int core_stage = 0;
+     (void)PE_parse_boot_argn("suryacore", &core_stage, sizeof(core_stage));
+-    if (core_stage > 0 && st.gx_powered) {
++    if (core_stage > 0 && core_stage <= 3 && !pt_res && !pwr_res && st.oob_ok && st.gx_powered &&
++        (core_stage == 1 || (zap.authenticated && !zap.released && unixnu.stage == 3 && !unixnu.code))) {
+         vm_offset_t core_regs = ml_io_map(SURYA_GPU_PA, SURYA_GPU_SIZE);
+         if (core_regs) surya_gpu_core_run(core_regs, (unsigned)core_stage, &unixnu, &core);
+     }
+@@ -503,25 +504,10 @@ surya_gpu_pt_diagnostic(void)
+                 core.smr_init[0], core.smr_init[1], core.smr_init[2], core.smr_init[3], core.smr_init[4],
+                 core.s2cr_init[0], core.s2cr_init[1], core.s2cr_init[2], core.s2cr_init[3], core.s2cr_init[4],
+                 core.scr1, core.gfsr);
+-            printf("SURYA CORE2: probe id bits %#x mask bits %#x; NUMSIDB %u; stream 0 on group %d, SMR %#x\n", core.smr_idmask,
+-                core.smr_maskmask, core.numsidb, core.attach_slot, core.smr_want);
+-            printf("SURYA CORE2: after the tries GFSR=%#x GFSYNR0=%#x\n", core.gfsr_after, core.gfsynr0);
+-            if (core.dived) {
+-                printf("SURYA CORE2: dive: valid with S2CR fault -> %#x; SMR first -> %#x; late reads %#x %#x %#x; valid+wide id -> %#x; S2CR bypass -> %#x\n",
+-                    core.dive_fault_valid, core.dive_smr_first, core.dive_late[0], core.dive_late[1], core.dive_late[2],
+-                    core.dive_wide, core.dive_bypass);
+-                printf("SURYA CORE2: SMMU sCR0=%#x sCR1=%#x sCR2=%#x sACR=%#x ID7=%#x GFAR=%#llx\n", core.glob_scr0, core.glob_scr1,
+-                    core.glob_scr2, core.glob_sacr, core.glob_id7, core.glob_gfar);
+-            }
+-            for (unsigned i = 0; i < core.ntries; i++)
+-                printf("SURYA CORE2: try %u: group %u wrote SMR %#x read %#x (S2CR %#x)\n", i, core.tries[i].slot,
+-                    core.tries[i].wrote, core.tries[i].read, core.tries[i].s2cr);
+-            printf("SURYA CORE2: 5 ms after the CP start (no command yet): FSR=%#x FAR=%#llx RBBM_STATUS=%#x\n", core.fsr_start,
+-                core.far_start, core.status_start);
+-            printf("SURYA CORE2: before any command CP_INT=%#x HW_FAULT=%#x INT0=%#x; %u extra user streams attached\n",
+-                core.pre_cp_int, core.pre_hw_fault, core.pre_int0, core.extra_took);
+-            for (unsigned i = 0; i < 3; i++)
+-                printf("SURYA CORE2: extra stream %#x: SMR %#x S2CR %#x\n", core.extra[i].id, core.extra[i].smr, core.extra[i].s2cr);
++            printf("SURYA CORE2: stream 0 on group %d GFSR=%#x GFSYNR0=%#x\n",
++                core.attach_slot, core.gfsr_after, core.gfsynr0);
++            printf("SURYA CORE2: before start FSR=%#x FAR=%#llx status=%#x CP_INT=%#x HW_FAULT=%#x INT0=%#x\n",
++                core.fsr_start, core.far_start, core.status_start, core.pre_cp_int, core.pre_hw_fault, core.pre_int0);
+             printf("SURYA CORE2: fault syndrome FSYNR0=%#x FSYNR1=%#x GFSR=%#x; shadow rptr word %#x; catch page: %u dwords changed\n",
+                 core.cb_fsynr0, core.cb_fsynr1, core.gfsr_end, core.scratch0, core.catch_hits);
+             for (unsigned i = 0; i < core.catch_hits && i < SURYA_CORE_CATCH; i++)
+@@ -530,8 +516,11 @@ surya_gpu_pt_diagnostic(void)
+                 core.rptr, core.wptr, (core.wptr && core.rptr == core.wptr) ? "CAUGHT UP" : "NOT CAUGHT UP",
+                 core.status_cp, core.int0, core.hw_fault, core.cp_int, core.sqe_word0, core.sqe_word1);
+         }
+-        printf(core_stage >= 2 ? "Only CP_ME_INIT was sent to the GPU; Metal acceleration not enabled\n" :
+-            "No GPU commands submitted; Metal acceleration not enabled\n");
++        int bench = 0;
++        (void)PE_parse_boot_argn("suryabench", &bench, sizeof(bench));
++        printf("SURYA CORE: requested=%d reached=%u stop=%d. Metal not enabled\n",
++            core_stage, core.done, core.s2_stop);
++        if (bench == 1) return;
+         printf("Launchd intentionally paused. Power + Volume Down: Fastboot\n");
+         (void)tsleep(&wait_channel, PZERO, "gpudiag", hz * 5);
+     }
+diff --git a/bsd/dev/surya_osm.c b/bsd/dev/surya_osm.c
+index 757097d..8cfb4ee 100644
+--- a/bsd/dev/surya_osm.c
++++ b/bsd/dev/surya_osm.c
+@@ -4,6 +4,8 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
+ #include <mach/machine.h>
+ #include <pexpert/pexpert.h>
+ #include <vm/vm_kern.h>
+@@ -13,6 +15,15 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern void sweet_usb_probe(void);
+ extern int hz;
+ void surya_osm_start(void);
++extern void surya_gpu_pt_diagnostic(void);
++
++static void
++bench_gpu(void *arg __unused, wait_result_t wr __unused)
++{
++	surya_gpu_pt_diagnostic();
++	printf("SURYA BENCH: GPU diagnostic returned\n");
++	(void)thread_terminate(current_thread());
++}
+ 
+ static void
+ osm_cluster(const char *name, vm_offset_t domain, unsigned cores, unsigned target_khz, bool apply)
+@@ -73,6 +84,16 @@ surya_osm_start(void)
+ 	/* As in shim/shim.c, ask ABL for fastboot on the next warm boot. */
+ 	static int channel;
+ 	vm_offset_t imem = ml_io_map(0x146a8000, 0x4000);
++	int gpu = 0;
++	(void)PE_parse_boot_argn("suryagpummu", &gpu, sizeof(gpu));
++	if (gpu == 1 && imem) {
++		thread_t worker;
++		if (kernel_thread_start(bench_gpu, NULL, &worker) == KERN_SUCCESS) {
++			thread_deallocate(worker);
++		} else {
++			printf("SURYA BENCH: GPU thread failed\n");
++		}
++	}
+ 	printf("SURYA BENCH: RAM test complete, returning to Fastboot in 40 seconds\n");
+ 	(void)tsleep(&channel, PZERO, "suryabench", hz * 40);
+ 	if (!imem) return;

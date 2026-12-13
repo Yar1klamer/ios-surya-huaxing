@@ -201,6 +201,15 @@ class SuryaTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             surya.validate_payload(blob.replace(b'sweetusb=3', b'sweetusb=2'))
 
+    def test_gpu_bench_needs_pinned_firmware_and_ram_root(self):
+        cmd = surya.GPU_BENCH_CMDLINE.encode()
+        for apple, error in ((False, 'GMU'), (True, 'command line')):
+            with self.subTest(apple=apple):
+                blob = payload(apple)
+                blob[mkpayload.CMDLINE:mkpayload.SEG_TABLE] = cmd.ljust(mkpayload.BOOT_LINE_LENGTH, b'\0')
+                with self.assertRaisesRegex(ValueError, error):
+                    surya.validate_payload(blob)
+
     def test_osm_gui_excludes_bench_reset_and_serial(self):
         blob = payload(apple=True)
         cmd = surya.APPLE_OSM_CMDLINE.encode()
