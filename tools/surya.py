@@ -82,7 +82,12 @@ def with_cpus(cmdline, cpus):
     return re.sub(r'\bcpus=\d+', f'cpus={cpus}', cmdline, count=1)
 
 
-def build(base, size, *, seed=None, qemu=False, product=None, storage=None, apple_root=False, cpus=1):
+VIRT_GICR_WINDOW = 0xf60000  # 123 GICv3 redistributors starting at 0x080a0000
+
+
+def build(base, size, *, seed=None, qemu=False, product=None, storage=None, apple_root=False,
+          cpus=1, qemu_smc=False):
+    qemu = qemu or qemu_smc
     validate_memory(base, size)
     if not 1 <= cpus <= 8:
         raise ValueError('cpus must be 1..8 (cores 0-5 A55, 6-7 A76)')
@@ -93,6 +98,16 @@ def build(base, size, *, seed=None, qemu=False, product=None, storage=None, appl
             mkadt.cstr('xiaomi,surya') + mkadt.cstr('qcom,sm7150') + mkadt.cstr('AppleARM'))
     setprop(root, 'surya-port-revision', mkadt.cstr('ramdisk-1'))
     chosen = child(root, 'chosen')
+    if qemu_smc:
+        # virt groups 16 CPUs per Aff1. Select the first one of each group
+        # to run the phone's PSCI path on an unmodified SM7150 kernel.
+        setprop(chosen, 'surya-qemu-smc', mkadt.u32(1))
+        for i, cpu in enumerate(child(root, 'cpus').children):
+            cpu.props = [p for p in cpu.props if p[0] != 'surya-qemu-psci']
+            setprop(cpu, 'reg', mkadt.u32(i << 8))
+        setprop(child(child(root, 'arm-io'), 'gic'), 'reg',
+                mkadt.u64(mkadt.QEMU_GICD - mkadt.SOC_BASE, mkadt.GICD_SIZE,
+                          mkadt.QEMU_GICR - mkadt.SOC_BASE, VIRT_GICR_WINDOW))
     setprop(chosen, 'dram-base', mkadt.u64(base))
     setprop(chosen, 'dram-size', mkadt.u64(size))
     setprop(chosen, 'firmware-version', mkadt.cstr('surya-shim'))
@@ -146,20 +161,24 @@ def validate_topology(root, count, *, target=None):
     gic = child(child(root, 'arm-io'), 'gic')
     virtual = gic.prop('virtual-timer-intid') == mkadt.u32(mkadt.QEMU_VTIMER_INTID)
     board = 'qemu' if virtual else 'phone'
+    smc = child(root, 'chosen').prop('surya-qemu-smc')
+    if smc is not None and (not virtual or smc != mkadt.u32(1)):
+        raise ValueError('invalid QEMU SMC marker')
+    hvc = virtual and smc is None
     if target is not None and target != board:
         raise ValueError(f'expected {target} topology, found {board}')
     gd, gr, irq = ((mkadt.QEMU_GICD, mkadt.QEMU_GICR, mkadt.QEMU_VTIMER_INTID)
                    if virtual else (mkadt.GICD, mkadt.GICR, mkadt.VTIMER_INTID))
     if (gic.prop('reg') != mkadt.u64(gd - mkadt.SOC_BASE, mkadt.GICD_SIZE,
-                                     gr - mkadt.SOC_BASE, mkadt.GICR_SIZE)
+                                     gr - mkadt.SOC_BASE, VIRT_GICR_WINDOW if smc else mkadt.GICR_SIZE)
             or gic.prop('virtual-timer-intid') != mkadt.u32(irq)):
         raise ValueError('invalid interrupt controller for CPU topology')
     nodes = child(root, 'cpus').children
     if not 1 <= count <= 8 or count != len(nodes):
         raise ValueError('cpus= boot argument does not match the ADT CPU nodes')
     for core, node in enumerate(nodes):
-        if (node.prop('reg') != mkadt.u32(core if virtual else core << 8)
-                or node.prop('surya-qemu-psci') != (mkadt.u32(1) if virtual and count > 1 else None)):
+        if (node.prop('reg') != mkadt.u32(core if hvc else core << 8)
+                or node.prop('surya-qemu-psci') != (mkadt.u32(1) if hvc and count > 1 else None)):
             raise ValueError(f'invalid MPIDR or PSCI conduit on cpu{core}')
     return board
 
@@ -298,21 +317,25 @@ def main():
     p.add_argument('--memory-evidence', type=Path, required=True, help='local DT/map source; recorded, never inferred from sweet')
     p.add_argument('--product-adt', type=Path)
     p.add_argument('--apple-root', action='store_true', help='prepare bounded writable Apple root profile; do not boot before approved installation')
-    p.add_argument('--qemu', action='store_true')
+    machine = p.add_mutually_exclusive_group()
+    machine.add_argument('--qemu', action='store_true')
+    machine.add_argument('--qemu-smc', action='store_true', help='virt with EL2 and SM7150 MPIDRs')
     p.add_argument('--cpus', type=int, default=1, help='CPU nodes in the ADT (1..8); pass the same value to mksurya-apple-root.py --cpus')
     p.add_argument('--storage-evidence', type=Path, help='live Poco controller evidence; read-only probe only')
     a = p.parse_args()
     if not a.memory_evidence.is_file():
         p.error('--memory-evidence must name an existing local source file')
     storage = json.loads(a.storage_evidence.read_text(encoding='utf-8')) if a.storage_evidence else None
-    root = build(a.dram_base, a.dram_size, qemu=a.qemu, product=a.product_adt, storage=storage, apple_root=a.apple_root, cpus=a.cpus)
+    root = build(a.dram_base, a.dram_size, qemu=a.qemu, product=a.product_adt, storage=storage,
+                 apple_root=a.apple_root, cpus=a.cpus, qemu_smc=a.qemu_smc)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_bytes(adt.serialize(root))
     a.out.with_suffix('.json').write_text(json.dumps(dict(board='surya', upstream=UPSTREAM,
         memory_evidence=str(a.memory_evidence.resolve()),
         memory_evidence_sha256=hashlib.sha256(a.memory_evidence.read_bytes()).hexdigest(),
         memory_verified_on_device=False,
-        kernel_target='SURYA', qemu=a.qemu, command_line=with_cpus(APPLE_CMDLINE if a.apple_root else CMDLINE, a.cpus), cpus=a.cpus,
+        kernel_target='SURYA', qemu=a.qemu or a.qemu_smc, qemu_smc=a.qemu_smc,
+        command_line=with_cpus(APPLE_CMDLINE if a.apple_root else CMDLINE, a.cpus), cpus=a.cpus,
         apple_root=a.apple_root,
         storage_probe=bool(storage),
         storage_evidence_sha256=hashlib.sha256(a.storage_evidence.read_bytes()).hexdigest() if storage else None,

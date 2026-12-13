@@ -105,6 +105,20 @@ def stub(ba_pa, entry_pa):
     return struct.pack('<4I2Q', 0x58000080, 0x580000a1, 0xd61f0020, 0xd503201f, ba_pa, entry_pa)
 
 
+def el2_stub(ba_pa, entry_pa):
+    """Enter EL1h from QEMU virt virtualization=on like sweet_secondary_entry."""
+    code = (
+        0xd5034fdf, 0xd2b00002, 0xd51c1102,  # mask interrupts, HCR_EL2.RW
+        0xd51c211f, 0xd51c115f, 0xd51c113f,  # VTTBR, CPTR, MDCR = 0
+        0xd2800062, 0xd51ce102, 0xd51ce07f,  # CNTHCTL=3, CNTVOFF=0
+        0xd53cc9a2, 0xb2400042, 0xb27d0042, 0xd51cc9a2,  # ICC_SRE |= 9
+        0xd2810002, 0xf2a61a02, 0xd5181002, 0xd5033fdf,  # SCTLR_EL1=0x30d00800, isb
+        0x580000e0, 0x58000101, 0xd51c4021,  # x0=boot_args, ELR_EL2=entry
+        0xd28078a2, 0xd51c4002, 0xd69f03e0, 0xd503201f,  # SPSR_EL2=0x3c5, eret, nop
+    )
+    return struct.pack('<24I2Q', *code, ba_pa, entry_pa)
+
+
 def write_png(path, raw):
     rows = []
     for y in range(FB_H):
@@ -192,13 +206,13 @@ def unwrap_console(total, ring):
     return ring[head:] + ring[:head]
 
 
-def boot_evidence(log, cpus):
+def boot_evidence(log, cpus, smc=False):
     return dict(md0='BSD root: md0' in log,
                 pid1='SWEET userspace: init running as PID 1' in log,
                 heartbeats=log.count('SWEET init: still alive'),
                 sgi_verified=f'SWEET CPU: {cpus}/{cpus} CPUs initialized, SGI1 verified' in log,
                 secondary_cpus=[i for i in range(1, cpus)
-                                if f'SWEET CPU: cpu={i} mpidr=0x{i:x} came alive; SGI1 OK' in log])
+                                if f'SWEET CPU: cpu={i} mpidr=0x{(i << 8 if smc else i):x} came alive; SGI1 OK' in log])
 
 
 def qmp(sock_path, *cmds, saves=(), process=None):
@@ -271,7 +285,7 @@ def main():
     ap.add_argument('--hmp', action='append', default=[], help='extra monitor command run after stop (repeatable), e.g. "x /8gx 0xfffffe..."')
     ap.add_argument('--cpu', default='cortex-a76', help='QEMU CPU model (default: cortex-a76)')
     ap.add_argument('--smp', type=int, default=1, choices=range(1, 9),
-                    help='number of virtual CPUs (SURYA SMP requires patch 0116)')
+                    help='active guest CPUs (SMC uses Aff1, compact HVC needs patch 0116)')
     ap.add_argument('--kernel', help='matching unstripped kernel, for exact framebuffer text decoding (uses llvm-nm)')
     ap.add_argument('--fail-on-panic', action='store_true', help='exit 2 for a visible panic, 3 for incomplete/blank decoding; requires --kernel')
     ap.add_argument('--require-init', action='store_true',
@@ -304,15 +318,19 @@ def main():
 
     payload = open(a.payload, 'rb').read()
     tree_off, tree_size = struct.unpack_from('<QQ', payload, 0x20)
-    if a.smp > 1 or b'surya-qemu-psci' in payload[tree_off:tree_off + tree_size]:
+    tree = payload[tree_off:tree_off + tree_size]
+    smc = b'surya-qemu-smc\0' in tree
+    if a.smp > 1 or smc or b'surya-qemu-psci' in tree:
         import surya
         try:
             profile = surya.validate_payload(payload, target='qemu')
+            root, _ = surya.adt.parse(tree)
+            smc = surya.child(root, 'chosen').prop('surya-qemu-smc') is not None
         except ValueError as exc:
             ap.error(str(exc))
         if f'cpus={a.smp}' not in profile['cmdline'].split():
             ap.error('--smp must match the SURYA cpus= argument')
-        if b'surya-qemu-psci' not in payload[:tree_off]:
+        if not smc and a.smp > 1 and b'surya-qemu-psci' not in payload[:tree_off]:
             ap.error('QEMU SMP requires an XNU kernel with patch 0116')
     font = None
     if a.kernel:
@@ -330,7 +348,8 @@ def main():
 
     phys_base, img, ba_pa, entry_pa = build_image(payload)
     open(f'{out}/ram.bin', 'wb').write(img)
-    open(f'{out}/stub.bin', 'wb').write(stub(ba_pa, entry_pa))
+    start = el2_stub if smc else stub
+    open(f'{out}/stub.bin', 'wb').write(start(ba_pa, entry_pa))
     print(f'phys_base={phys_base:#x} boot_args={ba_pa:#x} entry={entry_pa:#x}', file=sys.stderr)
 
     mon = f'{out}/mon.sock'
@@ -342,7 +361,10 @@ def main():
     # Windows QEMU builds need no Unix sockets or listening TCP ports.
     pipes = os.name == 'nt' and not a.gdb
     channel = 'stdio' if pipes else f'unix:{mon},server,nowait'
-    cmd = ['qemu-system-aarch64', '-M', 'virt,gic-version=3', '-cpu', a.cpu, '-smp', str(a.smp), '-m', f'{ram_gib}G',
+    machine = 'virt,gic-version=3' + (',virtualization=on' if smc else '')
+    # Only slots 0,16,... are present in the SMC guest's tree. All others stay off.
+    slots = 1 + (a.smp - 1) * 16 if smc else a.smp
+    cmd = ['qemu-system-aarch64', '-M', machine, '-cpu', a.cpu, '-smp', str(slots), '-m', f'{ram_gib}G',
            '-nographic', '-monitor', 'none', '-nic', 'none',
            '-serial', f'file:{out}/serial.txt', '-qmp', channel,
            '-d', 'int,guest_errors,unimp', '-D', f'{out}/qemu.log', '-no-reboot',
@@ -399,7 +421,7 @@ def main():
                     ring.unlink()
                     Path(out, 'console.txt').write_bytes(log.encode('utf-8'))
                     result.update(console_bytes=total, console_wrapped=total > LOG_SIZE,
-                                  cpus=a.smp, **boot_evidence(log, a.smp))
+                                  cpus=a.smp, qemu_slots=slots, smc=smc, **boot_evidence(log, a.smp, smc))
                     if screen_result(log, 0)['status'] == 'panic':
                         result['status'] = 'panic'
             os.unlink(f'{out}/fb.raw')

@@ -37,3 +37,13 @@ class QemuConsoleTests(unittest.TestCase):
         for bad in [symbols.replace('11000', '10000'), symbols.replace('11008', '500000')]:
             with self.assertRaises(ValueError):
                 read(blob, bad, 'out')
+
+    def test_smc_uses_phone_mpidrs_and_el2_entry(self):
+        code = q['el2_stub'](0x106000000, 0x102000000)
+        self.assertEqual(len(code), 112)
+        self.assertEqual(struct.unpack_from('<QQ', code, 96), (0x106000000, 0x102000000))
+        self.assertEqual(struct.unpack_from('<I', code, 88)[0], 0xd69f03e0)  # eret
+        log = '\n'.join(f'SWEET CPU: cpu={i} mpidr=0x{i << 8:x} came alive; SGI1 OK'
+                        for i in range(8))
+        self.assertEqual(q['boot_evidence'](log, 8, True)['secondary_cpus'], list(range(1, 8)))
+        self.assertEqual(q['boot_evidence'](log, 8, False)['secondary_cpus'], [])

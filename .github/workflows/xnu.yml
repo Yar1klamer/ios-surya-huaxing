@@ -3,6 +3,13 @@ name: xnu
 on:
   workflow_dispatch:
     inputs:
+      build_runner:
+        description: macOS 15 build host (Intel is an alternative if Arm hosts are busy)
+        type: choice
+        options:
+          - macos-15
+          - macos-15-intel
+        default: macos-15
       macos_version:
         description: macOS release whose xnu to build (13.5 = xnu-8796, iOS 16 era)
         default: "13.5"
@@ -35,7 +42,7 @@ env:
 jobs:
   build:
     # Patch 0111 supplies the IORPC.kernelContent field used by Xcode 16 iig.
-    runs-on: macos-15
+    runs-on: ${{ inputs.build_runner || 'macos-15' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -135,4 +142,43 @@ jobs:
         with:
           name: xnu-kernel
           path: out/
+          if-no-files-found: warn
+
+  boot-surya:
+    needs: build
+    if: github.event_name == 'push' || (inputs.machine_config == 'SURYA' && inputs.kernel_config == 'DEVELOPMENT')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: xnu-kernel
+          path: kernel
+      - name: Prepare RAM-only test
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-arm clang llvm
+          (cd kernel && sha256sum -c SHA256SUMS)
+          clang -target arm64-apple-ios16.0 -c tools/sweet-init.S -o init.o
+          python3 tools/mkinit.py init.o test-init
+      - name: Verify SM7150 affinities and compact virt topology
+        run: |
+          set -eu
+          k=kernel/kernel.development.surya
+          for mode in qemu-smc qemu; do
+            python3 tools/surya.py virt.adt "--$mode" --cpus 8 --dram-base 0xa0000000 \
+              --dram-size 0x20000000 --memory-evidence tools/qemu-sweet.py
+            python3 tools/mksurya-payload.py "$k" virt.adt test-init virt.bin --cpus 8
+            python3 tools/qemu-sweet.py virt.bin "boot/$mode" --kernel "$k" \
+              --smp 8 --secs 120 --require-init
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: surya-boot
+          path: |
+            boot/*/console.txt
+            boot/*/fb.png
+            boot/*/result.json
           if-no-files-found: warn

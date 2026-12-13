@@ -86,6 +86,20 @@ class SuryaTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             surya.build(0x100000000, 0x20000000, storage={**evidence, 'disk_writes_allowed': True})
 
+    def test_virtual_smc_preserves_phone_mpidrs_only(self):
+        tree = surya.build(0xa0000000, 0x20000000, qemu_smc=True, cpus=8)
+        self.assertEqual(surya.validate_topology(tree, 8, target='qemu'), 'qemu')
+        with self.assertRaisesRegex(ValueError, 'expected phone'):
+            surya.validate_topology(tree, 8, target='phone')
+        for i, cpu in enumerate(surya.child(tree, 'cpus').children):
+            self.assertEqual(cpu.prop('reg'), mkadt.u32(i << 8))
+            self.assertIsNone(cpu.prop('surya-qemu-psci'))
+        gic = surya.child(surya.child(tree, 'arm-io'), 'gic')
+        self.assertEqual(gic.prop('reg')[-8:], mkadt.u64(0xf60000))
+        surya.setprop(gic, 'reg', gic.prop('reg')[:-8] + mkadt.u64(0x100000))
+        with self.assertRaisesRegex(ValueError, 'interrupt controller'):
+            surya.validate_topology(tree, 8)
+
     def test_memory_rejects_unaligned_or_framebuffer_overlap(self):
         for base, size in [(0x100000001, 0x20000000), (0x100000000, 1),
                            (0x9c000000, 0x20000000), (1 << 40, 0x20000000)]:
