@@ -74,7 +74,19 @@ jobs:
         env:
           # keep going after errors so one run reports every compile failure
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
-        run: bash build.sh
+        shell: bash
+        run: |
+          set -o pipefail
+          bash build.sh 2>&1 | tee "$RUNNER_TEMP/xnu-build.log"
+
+      - name: Collect compiler diagnostics
+        if: failure()
+        run: |
+          mkdir -p out
+          if [ -f "$RUNNER_TEMP/xnu-build.log" ]; then
+            grep -E '(^|[ :])(fatal )?error:|Undefined symbols|^ld:|^make.*\*\*\*' \
+              "$RUNNER_TEMP/xnu-build.log" | tail -200 > out/compiler-errors.txt || true
+          fi
 
       - name: Package build tree for local compiles
         if: always()

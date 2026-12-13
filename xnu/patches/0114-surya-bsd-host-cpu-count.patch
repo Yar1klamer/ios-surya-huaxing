@@ -1,0 +1,27 @@
+diff --git a/bsd/dev/surya_osm.c b/bsd/dev/surya_osm.c
+index 8cfb4ee..1aee1b3 100644
+--- a/bsd/dev/surya_osm.c
++++ b/bsd/dev/surya_osm.c
+@@ -6,7 +6,8 @@
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+-#include <mach/machine.h>
++#include <mach/mach_host.h>
++#include <mach/thread_act.h>
+ #include <pexpert/pexpert.h>
+ #include <vm/vm_kern.h>
+ #include "surya_osm.h"
+@@ -70,7 +71,11 @@ surya_osm_start(void)
+ 	(void)PE_parse_boot_argn("rd", root, sizeof(root));
+ 	bool test = bench == 1 && !rw && !strcmp(root, "md0");
+ 	if (test) sweet_usb_probe();
+-	unsigned online = machine_info.logical_cpu;
++	/* Same BSD host selector as kern_mib.c (hw.logicalcpu). */
++	host_basic_info_data_t info = {0};
++	mach_msg_type_number_t count = HOST_BASIC_INFO_COUNT;
++	unsigned online = host_info((host_t)1, HOST_BASIC_INFO, (host_info_t)&info, &count)
++	    == KERN_SUCCESS ? info.logical_cpu : 0;
+ 	printf("SURYA OSM: online=%u mode=%d bench=%u\n", online, mode, (unsigned)test);
+ 	/* Both clusters share one 16K-aligned mapping. The L3 vote is left to firmware. */
+ 	if (online >= 1 && online <= 8) {
