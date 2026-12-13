@@ -15,6 +15,8 @@ if __name__ == '__main__':
     p.add_argument('out', type=Path)
     p.add_argument('--cpus', type=int, default=1, choices=range(1, 9))
     mode = p.add_mutually_exclusive_group()
+    mode.add_argument('--cpu-probe', action='store_true',
+                      help='read OSM state and collect a USB log without changing CPU votes')
     mode.add_argument('--cpu-bench', action='store_true',
                    help='measure SM7150 OSM votes, stream USB serial output and return to Fastboot')
     mode.add_argument('--gpu-bench', type=Path, metavar='FW',
@@ -28,9 +30,11 @@ if __name__ == '__main__':
     m = mkpayload.parse_macho(kernel)
     if m['cputype'] != 0x100000c or m['cpusub'] != 0:
         raise SystemExit('SURYA requires plain arm64, not arm64e')
-    if (a.cpu_bench or a.gpu_bench or a.radio_bench) and b'SURYA BENCH: RAM test complete' not in kernel:
+    if (a.cpu_probe or a.cpu_bench or a.gpu_bench or a.radio_bench) and b'SURYA BENCH: RAM test complete' not in kernel:
         p.error('CPU diagnostic requires a SURYA kernel with patch 0112')
     cmd = surya.CPU_BENCH_CMDLINE if a.cpu_bench else surya.CMDLINE
+    if a.cpu_probe:
+        cmd = surya.CPU_PROBE_CMDLINE
     if a.radio_bench:
         if b'SURYA RADIO WLAN: SMEM code=' not in kernel:
             p.error('radio bench requires patch 0115')

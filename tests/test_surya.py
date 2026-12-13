@@ -231,6 +231,17 @@ class SuryaTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             surya.validate_payload(blob.replace(b'sweetusb=3', b'sweetusb=2'))
 
+    def test_isolate_cpu_clock_changes_from_other_benches(self):
+        blob = payload()
+        for profile in (surya.CPU_PROBE_CMDLINE, surya.GPU_BENCH_CMDLINE, surya.RADIO_BENCH_CMDLINE):
+            self.assertIn('suryaosm=1', profile.split())
+            self.assertNotIn('suryaosm=2', profile.split())
+        cmd = surya.CPU_PROBE_CMDLINE.encode()
+        blob[mkpayload.CMDLINE:mkpayload.SEG_TABLE] = cmd.ljust(mkpayload.BOOT_LINE_LENGTH, b'\0')
+        self.assertEqual(surya.validate_payload(blob)['stage'], 'ramdisk')
+        with self.assertRaises(ValueError):
+            surya.validate_payload(blob.replace(b'ufsrw=0', b'ufsrw=1'))
+
     def test_gpu_bench_needs_pinned_firmware_and_ram_root(self):
         cmd = surya.GPU_BENCH_CMDLINE.encode()
         for apple, error in ((False, 'GMU'), (True, 'command line')):

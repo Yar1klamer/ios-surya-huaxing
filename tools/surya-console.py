@@ -16,16 +16,18 @@ def bench_port(ports):
 
 def check_votes(raw, online):
     """Confirm register readback and activity, without claiming a measured frequency."""
-    for cluster, cores in [(b'A55', min(online, 6)), (b'A76', max(0, online - 6))]:
+    for cluster, cores, target in [(b'A55', min(online, 6), 1248000),
+                                   (b'A76', max(0, online - 6), 1555200)]:
         if not cores:
             continue
         prefix = rb'SURYA OSM ' + cluster
-        m = re.search(prefix + rb': votes=(\d+) target=\d+ kHz row=(\d+)\b', raw)
-        if not m or int(m[1]) not in (1, cores):
+        m = re.search(prefix + rb': votes=(\d+) target=(\d+) kHz row=(\d+)\b', raw)
+        if not m or int(m[1]) not in (1, cores) or int(m[2]) != target or int(m[3]) >= 40:
             return f'{cluster.decode()} missing LUT row or vote count'
         for i in range(int(m[1])):
-            vote = re.search(prefix + rb'\[%d\]: requested row \d+ -> (\d+) \((\d+) kHz\)' % i, raw)
-            if not vote or int(vote[1]) < int(m[2]) or not int(vote[2]):
+            vote = re.search(prefix + rb'\[%d\]: requested row (\d+) -> (\d+) \((\d+) kHz\)' % i, raw)
+            if (not vote or not max(int(vote[1]), int(m[3])) <= int(vote[2]) < 40
+                    or int(vote[3]) < target):
                 return f'{cluster.decode()}[{i}] missing vote readback'
         if not re.search(prefix + rb': counter delta in ~1 ms = [1-9]\d*', raw):
             return f'{cluster.decode()} missing cycle counter activity'
@@ -46,6 +48,12 @@ def report(raw, expect=None, cpus=None):
         return f'expected {cpus} CPUs, observed {online}'
     if b'SURYA BENCH: RAM test complete' not in raw:
         return 'incomplete RAM test'
+    if expect == 'probe':
+        if m[2] != b'1':
+            return 'expected OSM in read-only mode'
+        if online > 1 and (b'%d/%d CPUs initialized, SGI1 verified' % (online, online)) not in raw:
+            return 'missing SMP acknowledgment'
+        return None
     if expect == 'cpu':
         if m[2] != b'2':
             return 'read-only CPU probe'
@@ -72,7 +80,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('log', type=Path, help='new private log file')
     parser.add_argument('--timeout', type=int, default=90, help='total seconds including enumeration')
-    parser.add_argument('--expect', choices=['cpu', 'gpu', 'radio'], help='check the selected bench result')
+    parser.add_argument('--expect', choices=['probe', 'cpu', 'gpu', 'radio'], help='check the selected bench result')
     parser.add_argument('--cpus', type=int, choices=range(1, 9), help='required online count')
     parser.add_argument('--replay', action='store_true', help='check an existing log without opening USB')
     a = parser.parse_args()

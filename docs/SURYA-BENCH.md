@@ -1,0 +1,39 @@
+# RAM diagnostics on a Huaxing POCO X3 NFC
+
+The RAM profiles use the test-init root, omit UFS and keep root writes off.
+Only the separate CPU bench asks for higher clock votes. GPU and radio
+tests keep the CPU vote registers unchanged. The kernel requests a warm
+reset 40 seconds after the RAM test marker. A hang before that point can
+prevent a reset. A Fastboot transfer alone gives no boot result.
+
+| Image profile | CPUs to try | Console check | What to look for |
+|---|---|---|---|
+| cpu-probe | 1, then 6 | probe | CPU count, SGI1 on SMP, current LUT and votes |
+| cpu-bench | 8 | cpu | A55 and A76 votes, readback and counter progress |
+| gpu-bench | 6 | gpu | Completed worker, scratch marker and zero fault bits |
+| radio-bench | 6 | radio | GENI SE3 UART protocol and nonempty GLINK metadata |
+
+The private bundle needs shim-Image, stock.dtb, mkbootimg/mkbootimg.py,
+test-init and a RAM tree for each requested CPU count. Generate each tree
+from the device's reviewed physical memory map, with no storage argument.
+Use the firmware directory from the same unit for the GPU test.
+
+~~~sh
+python tools/surya.py research/macos-bundle/ram1.adt --cpus 1 --dram-base "$BASE" --dram-size "$SIZE" --memory-evidence "$FDT"
+bash tools/make-boot-image.sh "$KERNEL" cpu-probe research/probe1.img 1
+python tools/surya-console.py research/probe1.txt --expect probe --cpus 1 --timeout 120
+~~~
+
+The last command needs pyserial. Start it before temporary boot. In another
+terminal check the serial and product, then use `fastboot -s "$SERIAL" boot research/probe1.img`
+only for the intended surya. Keep console logs private. To inspect an
+existing capture, add `--replay` to the console command.
+
+The OSM lookup checks requested rows and activity. It cannot establish the
+effective clock rate. A successful GPU marker would prove command submission
+to a private scratch page. Rendering still needs a graphics driver. See
+[WCN3990](SURYA-RADIO.md) for the limits of the radio test.
+
+Patch 0117 applies the [board kernel's FSR_FAULT mask](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/surya-q-oss/drivers/iommu/arm-smmu-regs.h#L222-L235).
+The older 0115 GPU diagnostic may stop at step 8 on a raw CB_FSR of 0x400.
+Preserve the raw status, CP interrupt, hardware fault and scratch lines.

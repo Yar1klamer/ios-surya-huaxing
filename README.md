@@ -4,18 +4,24 @@ Adaptation of [ios-sweet](https://github.com/dipa-studio/ios-sweet), pinned at
 `11da58bd050672960c0a83b5bef2176047eea479`. Target: **Poco X3 NFC (`surya`),
 SM7150 / Snapdragon 732G**. Other Poco X3 variants are not targets.
 
-**Native SURYA XNU boots Apple launchd and has rendered the iOS Lock Screen.**
-The Tianma touchscreen firmware upload and physical touch-down/up events reaching
-HID are verified. Normal GUI gesture testing still needs the owner's result.
-Repeated daemon launches and overall stability still need diagnosis.
-Graphics currently use the CPU; native Adreno Vulkan/Metal acceleration is not
-implemented. See [graphics bring-up and host translation tests](docs/graphics-bringup.md).
+**This fork targets the Huaxing panel.** Recovery confirmed the NT36672C
+Huaxing display and an existing Apple HFSX volume with launchd, dyld and
+SpringBoard. The Lock Screen and touch results from the earlier Tianma unit
+belong to that unit. The current kernel still needs a physical GUI test.
+
+| Area | Evidence | Open work on Huaxing |
+|---|---|---|
+| CPU | Kernel 0115 booted [eight emulated CPUs via PSCI](docs/SURYA-QEMU.md) and reached the RAM disk PID 1 | Verify CPU acknowledgments and OSM votes on the handset |
+| Adreno 618 | [Command and memory model](tests/test_surya_submission.py) checks submission and stop conditions | Check the GPU marker on hardware. Graphics still use the CPU. Metal acceleration remains unavailable |
+| Wi-Fi | [WLFW message tests](docs/SURYA-RADIO.md) through board identification | Modem, QRTR, memory setup, network driver and association |
+| Bluetooth | Recovery returned the WCN3990 ROM version. The host verified firmware framing | XNU power, UART, firmware transfer and pairing |
+
+Use the [RAM diagnostic profiles](docs/SURYA-BENCH.md) before trying
+the writable GUI. See [graphics bring-up](docs/graphics-bringup.md) for
+the earlier graphics work.
 Upstream Redmi Note 10 Pro results belong to that device. Its original
 [README](README.sweet.md) is preserved as reference; its userdata-erasing
 installation steps are not the procedure for this Poco port.
-
-The previous independent Poco project is suspended and preserved at
-`C:/Users/Arbuxik/Documents/ChatGPT/fdsfsdfdsfsdfffff`. This checkout is separate.
 
 ## Implemented
 
@@ -101,14 +107,11 @@ will be run under the current owner's preference.
 ## Verification and remaining work
 
 Run `python3 -m unittest discover -s tests -v` and
-`python3 tools/validate-repo.py`. The Poco shim and test-init assembly compile
-locally. Patch 0082 applies to the relevant sources after patches 0001–0081;
-this is not a full kernel compile or runtime test.
-
-Next: validate Poco storage/clock/reset details and bring up storage read-only;
-Poco panel refresh, touch, keys and power details; separately approved
-installation of the prepared iOS userspace.
+`python3 tools/validate-repo.py`. See [the work log](WORKLOG.md) for build
+results, test coverage and the last confirmed state of the Huaxing unit.
 Do not reuse Redmi GPIO/rail values, partition offsets or installation approvals.
+
+### Earlier Poco tests
 
 Earlier Poco UEFI diagnostics observed framebuffer `0x9c000000`, 1080×2400,
 4320-byte stride. This agrees with the inherited console layout but does not

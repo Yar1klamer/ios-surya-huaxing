@@ -4,7 +4,7 @@
 # Never touches the phone: the result is only for "fastboot boot".
 #
 # Usage: tools/make-boot-image.sh KERNEL PROFILE OUT.img [CPUS]
-#   PROFILE  gui | osm | cpu-bench | gpu-bench | radio-bench | touch | gpu | gpu-zap | gpu-core1..3 | diag    (osm = GUI with CPU clock votes, *-bench = RAM-only test with USB serial,
+#   PROFILE  gui | osm | cpu-probe | cpu-bench | gpu-bench | radio-bench | touch | gpu | gpu-zap | gpu-core1..3 | diag    (only osm and cpu-bench request CPU clock changes,
 #                                                   gpu-zap = gpu + the zap shader handed to TrustZone, gpu-core1..3 = gpu-zap + the 3D core up to stage N, diag = daemon-stderr diagnostic)
 #   CPUS     boot CPU count, default 6 (8 is not stable)
 set -euo pipefail
@@ -16,7 +16,9 @@ BUNDLE=${BUNDLE:-$REPO/research/macos-bundle}
 KERNEL=$1 PROFILE=$2 OUT=$3 CPUS=${4:-6}
 case "$CPUS" in [1-8]) ;; *) echo "CPUS must be 1..8" >&2; exit 1 ;; esac
 ADT="$BUNDLE/smp$CPUS.adt"
-if [[ "$PROFILE" = *-bench ]]; then
+RAM_ONLY=0
+if [[ "$PROFILE" = *-bench || "$PROFILE" = cpu-probe ]]; then
+	RAM_ONLY=1
 	ADT="$BUNDLE/ram$CPUS.adt"
 	[ -s "$BUNDLE/test-init" ] || { echo "$PROFILE needs test-init (see tools/mkinit.py)" >&2; exit 1; }
 fi
@@ -27,6 +29,7 @@ done
 case "$PROFILE" in
 	gui)      ARGS=(--gui) ;;
 	osm)      ARGS=(--osm) ;;
+	cpu-probe) ARGS=(--cpu-probe) ;;
 	cpu-bench) ARGS=(--cpu-bench) ;;
 	gpu-bench) ARGS=(--gpu-bench "$FW") ;;
 	radio-bench) ARGS=(--radio-bench) ;;
@@ -39,7 +42,7 @@ case "$PROFILE" in
 esac
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
-if [[ "$PROFILE" = *-bench ]]; then
+if [[ "$RAM_ONLY" = 1 ]]; then
 	"$PYTHON" "$REPO/tools/mksurya-payload.py" "$KERNEL" "$ADT" "$BUNDLE/test-init" "$WORK/payload.bin" "${ARGS[@]}" --cpus "$CPUS"
 else
 	if [ "$PROFILE" != diag ]; then

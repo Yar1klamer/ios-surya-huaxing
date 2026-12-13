@@ -35,15 +35,25 @@ class BenchConsoleTest(unittest.TestCase):
 
     def test_cpu_votes_are_not_implied_by_online_count(self):
         raw = b'SWEET CPU: 8/8 CPUs initialized, SGI1 verified\n'
-        for cluster in (b'A55', b'A76'):
-            raw += b'SURYA OSM %s: votes=1 target=1248000 kHz row=3\n' % cluster
-            raw += b'SURYA OSM %s[0]: requested row 2 -> 3 (1248000 kHz)\n' % cluster
+        for cluster, target in ((b'A55', 1248000), (b'A76', 1555200)):
+            raw += b'SURYA OSM %s: votes=1 target=%d kHz row=3\n' % (cluster, target)
+            raw += b'SURYA OSM %s[0]: requested row 2 -> 3 (%d kHz)\n' % (cluster, target)
             raw += b'SURYA OSM %s: counter delta in ~1 ms = 1000000\n' % cluster
         self.assertIsNone(self.checked(raw, 'cpu'))
         self.assertTrue(self.checked(raw, 'cpu', 6))
         for bad in [raw.replace(b'row=3', b'row=-1'), raw.replace(b'-> 3', b'-> 2'),
-                    raw.replace(b'1000000', b'0'), raw.replace(b'A76', b'A55')]:
+                    raw.replace(b'1000000', b'0'), raw.replace(b'A76', b'A55'),
+                    raw.replace(b'1555200', b'1248000'), raw.replace(b'-> 3', b'-> 40'),
+                    raw.replace(b'row 2', b'row 4'), raw.replace(b'(1248000', b'(300000')]:
             self.assertTrue(self.checked(bad, 'cpu'))
+
+    def test_probe_accepts_a_missing_lut_but_not_changed_mode(self):
+        log = (b'SURYA OSM: online=1 mode=1 bench=1\nSURYA OSM A55: disabled\n'
+               b'SURYA BENCH: RAM test complete\n')
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(console['report'](log, 'probe', 1))
+            self.assertTrue(console['report'](log, 'cpu', 1))
+            self.assertTrue(console['report'](log.replace(b'mode=1', b'mode=2'), 'probe', 1))
 
     def test_gpu_needs_completed_worker_and_valid_readback(self):
         raw = (b'SURYA CORE: scratch readback=0x6180cafe expected=0x6180cafe\n'
