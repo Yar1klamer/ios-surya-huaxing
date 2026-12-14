@@ -49,11 +49,13 @@ void sr_hci_abort(struct sr_hci_transfer *x);
 enum sr_wifi_step {
 	SR_REGISTER, SR_HOST_CAP, SR_MSA_INFO, SR_CHECK_REGIONS, SR_MSA_READY,
 	SR_WAIT_MSA, SR_CAPABILITIES, SR_HAVE_BOARD, SR_FW_RUNNING,
-	SR_SEND_BDF, SR_CAL_REPORT, SR_WAIT_FW
+	SR_SEND_BDF, SR_CAL_REPORT, SR_WAIT_FW,
+	SR_WLAN_CONFIG, SR_WLAN_MODE, SR_WAIT_HTC
 };
 #define SR_BDF_SIZE 26328u
 #define SR_BDF_CHUNK 6144u
 #define SR_BDF_PACKET (SR_BDF_CHUNK + 41u)
+#define SR_WLAN_CONFIG_PACKET 559u
 struct sr_msa_region {
 	uint64_t address;
 	uint32_t size;
@@ -64,7 +66,8 @@ struct sr_wifi {
 	uint16_t pending;
 	uint8_t count, msa_indication;
 	struct sr_msa_region regions[2];
-	uint32_t board;
+	uint32_t chip, family, board;
+	uint8_t chip_present, board_present;
 	const uint8_t *bdf;
 	uint32_t bdf_sent;
 	uint8_t fw_indication;
@@ -76,9 +79,15 @@ size_t sr_wifi_request(struct sr_wifi *state, uint16_t txn, uint8_t *out, size_t
 int sr_wifi_receive(struct sr_wifi *state, const uint8_t *packet, size_t size);
 /* Only the future platform driver can confirm the requested memory setup. */
 int sr_wifi_regions_configured(struct sr_wifi *state);
-/* Supply the externally verified, immutable board file selected by the
- * platform after capabilities. Keep it alive until CAL_REPORT or reset. */
-int sr_wifi_board(struct sr_wifi *state, uint32_t board, const uint8_t *bdf, size_t size);
+/* Only the verified Xiaomi Surya SNOC tuple has a board file here. The
+ * platform must hash this exact immutable buffer before supplying it.
+ * Keep the buffer alive until CAL_REPORT or reset. */
+const char *sr_wifi_board_name(const struct sr_wifi *state);
+int sr_wifi_board(struct sr_wifi *state, const uint8_t *bdf, size_t size,
+    const uint8_t sha256[32]);
+/* Explicitly start the SNOC configuration exchange after this session
+ * loaded J20G and got FW_READY. No copy engine or radio I/O here. */
+int sr_wifi_configure(struct sr_wifi *state);
 void sr_wifi_reset(struct sr_wifi *state);
 
 /* A single direct AP/modem QRTR v1 route over a caller-owned GLINK

@@ -204,6 +204,8 @@ message(enum sr_wifi_step step)
 	case SR_CAPABILITIES: return 0x24;
 	case SR_SEND_BDF: return 0x25;
 	case SR_CAL_REPORT: return 0x26;
+	case SR_WLAN_CONFIG: return 0x23;
+	case SR_WLAN_MODE: return 0x22;
 	default: return 0;
 	}
 }
@@ -223,11 +225,26 @@ sr_wifi_reset(struct sr_wifi *s)
 	*s = (struct sr_wifi){0};
 }
 
-int
-sr_wifi_board(struct sr_wifi *s, uint32_t board, const uint8_t *bdf, size_t size)
+const char *
+sr_wifi_board_name(const struct sr_wifi *s)
 {
-	if (s->step != SR_HAVE_BOARD || s->pending || !bdf ||
-	    size != SR_BDF_SIZE || board != s->board) return -1;
+	/* SM7150 ath10k board-2.json, bus=snoc, variant=xiaomi_surya.
+	 * ff may be explicit or the Linux default for absent board_info. */
+	if (s->step != SR_HAVE_BOARD || s->pending || !s->msa_indication ||
+	    !s->chip_present || s->chip != 0x30214 || s->family != 0x4001 ||
+	    s->board != 0xff) return NULL;
+	return "bdf_j20g.bin";
+}
+
+int
+sr_wifi_board(struct sr_wifi *s, const uint8_t *bdf, size_t size, const uint8_t digest[32])
+{
+	static const uint8_t j20g[32] = {
+		0x69,0x27,0xdf,0x83,0x5c,0x8b,0xe6,0x70,0x12,0xd3,0xf2,0xc1,0x90,0xeb,0x79,0xc6,
+		0x2b,0xb6,0x33,0x6d,0x10,0x45,0x4f,0xe6,0x45,0xae,0x7f,0xd0,0x90,0x34,0x58,0x6d
+	};
+	if (!sr_wifi_board_name(s) || !bdf || size != SR_BDF_SIZE || !digest) return -1;
+	for (unsigned i = 0; i < sizeof(j20g); ++i) if (digest[i] != j20g[i]) return -1;
 	s->bdf = bdf;
 	s->bdf_sent = 0;
 	s->step = SR_SEND_BDF;
@@ -268,12 +285,74 @@ bdf_request(struct sr_wifi *s, uint16_t txn, uint8_t *out, size_t capacity)
 	return n;
 }
 
+int
+sr_wifi_configure(struct sr_wifi *s)
+{
+	/* A pre-existing firmware instance has unknown board/region state. */
+	if (s->step != SR_FW_RUNNING || s->pending || !s->msa_indication ||
+	    !s->count || s->bdf || s->bdf_sent != SR_BDF_SIZE) return -1;
+	s->step = SR_WLAN_CONFIG;
+	return 0;
+}
+
+static void put32(uint8_t *p, uint32_t v);
+
+/* WCN3990 SNOC wire parameters from Linux ath10k/snoc.c and htc.h.
+ * The three variable-length TLVs carry a byte count of records followed
+ * by packed little-endian fields. Never transmit native C padding. */
+static size_t
+snoc_config(struct sr_wifi *s, uint16_t txn, uint8_t *out, size_t cap)
+{
+	enum { IN = 1, OUT = 2, BOTH = 3, NO_IRQ = 8 };
+	/* Indexed by CE. Direction is relative to the application processor. */
+	static const struct { uint16_t dir, entries, bytes, flags; } ce[] = {
+		{OUT,32,2048,0}, {IN,32,2048,0}, {IN,64,2048,0}, {OUT,32,2048,0},
+		{OUT,256,256,NO_IRQ}, {OUT,1024,64,NO_IRQ}, {BOTH,32,16384,0},
+		{4,0,0,NO_IRQ}, {IN,32,2048,0}, {IN,32,2048,0}, {IN,32,2048,0}, {IN,32,2048,0}
+	};
+	/* WMI, control, test, HTT and log. The terminator is part of the TLV. */
+	static const struct { uint16_t id; uint8_t dir, pipe; } services[] = {
+		{0x104,OUT,3}, {0x104,IN,2}, {0x102,OUT,3}, {0x102,IN,2},
+		{0x101,OUT,3}, {0x101,IN,2}, {0x103,OUT,3}, {0x103,IN,2},
+		{0x100,OUT,3}, {0x100,IN,2}, {1,OUT,0}, {1,IN,2},
+		{0xfe00,OUT,0}, {0xfe00,IN,2}, {0x300,OUT,4}, {0x300,IN,1},
+		{0xfe00,OUT,5}, {0x301,IN,9}, {0x302,IN,10}, {0x600,IN,11}, {0,0,0}
+	};
+	/* First five are source indices, remaining seven are destination indices. */
+	static const uint8_t shadow[] = {0,3,4,5,7, 1,2,7,8,9,10,11};
+	enum { NC = sizeof(ce)/sizeof(ce[0]), NS = sizeof(services)/sizeof(services[0]),
+	       NR = sizeof(shadow), TOTAL = 7+3*4+20*NC+12*NS+4*NR };
+	_Static_assert(TOTAL == SR_WLAN_CONFIG_PACKET, "WLFW WLAN_CFG size");
+	if (cap < TOTAL) return 0;
+	out[0] = 0;
+	put16(out+1, txn);
+	put16(out+3, message(s->step));
+	put16(out+5, TOTAL-7);
+	uint8_t *p = out+7;
+	p[0] = 0x11; put16(p+1, 1+20*NC); p[3] = NC; p += 4;
+	for (unsigned i = 0; i < NC; ++i, p += 20) {
+		put32(p, i); put32(p+4, ce[i].dir); put32(p+8, ce[i].entries);
+		put32(p+12, ce[i].bytes); put32(p+16, ce[i].flags);
+	}
+	p[0] = 0x12; put16(p+1, 1+12*NS); p[3] = NS; p += 4;
+	for (unsigned i = 0; i < NS; ++i, p += 12) {
+		put32(p, services[i].id); put32(p+4, services[i].dir); put32(p+8, services[i].pipe);
+	}
+	p[0] = 0x13; put16(p+1, 1+4*NR); p[3] = NR; p += 4;
+	for (unsigned i = 0; i < NR; ++i, p += 4) {
+		put16(p, shadow[i]); put16(p+2, i < 5 ? 0x3c : 0x40);
+	}
+	s->pending = txn;
+	return TOTAL;
+}
+
 size_t
 sr_wifi_request(struct sr_wifi *s, uint16_t txn, uint8_t *out, size_t capacity)
 {
 	uint16_t id = message(s->step);
-	if (!id || !txn || s->pending) return 0;
+	if (!id || !txn || s->pending || !out) return 0;
 	if (s->step == SR_SEND_BDF) return bdf_request(s, txn, out, capacity);
+	if (s->step == SR_WLAN_CONFIG) return snoc_config(s, txn, out, capacity);
 	uint8_t packet[25] = {0};
 	size_t n = 7;
 	put16(packet + 1, txn);
@@ -289,6 +368,8 @@ sr_wifi_request(struct sr_wifi *s, uint16_t txn, uint8_t *out, size_t capacity)
 		n += field(packet + n, 2, SR_MSA_SIZE, 4);
 	} else if (s->step == SR_CAL_REPORT) {
 		n += field(packet + n, 1, 0, 1); /* no saved calibration records */
+	} else if (s->step == SR_WLAN_MODE) {
+		n += field(packet + n, 1, 0, 4); /* mission mode */
 	}
 	if (capacity < n) return 0;
 	put16(packet + 5, (uint16_t)(n - 7));
@@ -339,15 +420,24 @@ sr_wifi_receive(struct sr_wifi *s, const uint8_t *p, size_t n)
 		return 0;
 	}
 	if (p[0] == 4 && id == 0x2b && n == 7) {
-		if (s->step == SR_WAIT_MSA) s->step = SR_CAPABILITIES;
-		else if (s->step == SR_MSA_READY && s->pending) s->msa_indication = 1;
-		else return -1;
+		/* The asynchronous indication can straddle either reply. Do not
+		 * block CAP on it or start board transfer before both have arrived. */
+		if (s->msa_indication) return -1;
+		if (s->step == SR_WAIT_MSA) s->step = SR_HAVE_BOARD;
+		else if (s->step != SR_CAPABILITIES &&
+		    !(s->step == SR_MSA_READY && s->pending)) return -1;
+		s->msa_indication = 1;
 		return 0;
 	}
 	if (p[0] != 2 || !s->pending || get16(p + 1) != s->pending ||
 	    !id || id != message(s->step)) return -1;
 	/* Commit only complete, successful replies. Ignore unknown optional TLVs. */
 	struct sr_wifi next = *s;
+	if (s->step == SR_CAPABILITIES) {
+		next.chip = next.family = 0;
+		next.chip_present = next.board_present = 0;
+		next.board = 0xff;
+	}
 	unsigned result = 0, data = 0;
 	uint64_t status = 0;
 	p += 7;
@@ -359,14 +449,24 @@ sr_wifi_receive(struct sr_wifi *s, const uint8_t *p, size_t n)
 		if (len > n - 3) return -1;
 		p += 3;
 		if (tag == 2) {
-			if (result++ || len != 4 || get32(p)) return -1;
+			if (result++ || len != 4) return -1;
+			/* Older WLFW versions reject only HOST_CAP with QMI
+			 * failure / NOT_SUPPORTED. ath10k continues in that case. */
+			if (get32(p) && !(s->step == SR_HOST_CAP &&
+			    get16(p) == 1 && get16(p + 2) == 94)) return -1;
 		} else if (s->step == SR_REGISTER && tag == 0x10) {
 			if (data++ || len != 8) return -1;
 			status = get64(p);
 		} else if (s->step == SR_MSA_INFO && tag == 3) {
 			if (data++ || regions(&next, p, len)) return -1;
+		} else if (s->step == SR_CAPABILITIES && tag == 0x10) {
+			if (next.chip_present || len != 8) return -1;
+			next.chip_present = 1;
+			next.chip = get32(p);
+			next.family = get32(p + 4);
 		} else if (s->step == SR_CAPABILITIES && tag == 0x11) {
-			if (data++ || len != 4) return -1;
+			if (next.board_present || len != 4) return -1;
+			next.board_present = 1;
 			next.board = get32(p);
 		} else if (tag < 0x10) {
 			return -1;
@@ -382,10 +482,9 @@ sr_wifi_receive(struct sr_wifi *s, const uint8_t *p, size_t n)
 		if (!data) return -1;
 		next.step = SR_CHECK_REGIONS;
 		break;
-	case SR_MSA_READY: next.step = s->msa_indication ? SR_CAPABILITIES : SR_WAIT_MSA; break;
+	case SR_MSA_READY: next.step = SR_CAPABILITIES; break;
 	case SR_CAPABILITIES:
-		if (!data) return -1;
-		next.step = SR_HAVE_BOARD;
+		next.step = s->msa_indication ? SR_HAVE_BOARD : SR_WAIT_MSA;
 		break;
 	case SR_SEND_BDF:
 		if (!bdf_length(s)) return -1;
@@ -398,6 +497,8 @@ sr_wifi_receive(struct sr_wifi *s, const uint8_t *p, size_t n)
 	case SR_CAL_REPORT:
 		next.step = s->fw_indication ? SR_FW_RUNNING : SR_WAIT_FW;
 		break;
+	case SR_WLAN_CONFIG: next.step = SR_WLAN_MODE; break;
+	case SR_WLAN_MODE: next.step = SR_WAIT_HTC; break;
 	default: return -1;
 	}
 	next.pending = 0;

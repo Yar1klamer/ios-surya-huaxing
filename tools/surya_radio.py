@@ -70,6 +70,9 @@ def inspect(root, event):
     data = {}
     for name, (size, digest) in FILES.items():
         path = root / name
+        # Optional comparison fixture only. Do not substitute generic data.
+        if name == 'bdwlan.bin' and not path.exists():
+            continue
         if path.stat().st_size != size:
             raise ValueError('wrong size for ' + name)
         data[name] = path.read_bytes()
@@ -78,7 +81,8 @@ def inspect(root, event):
     revision = validate_bt(controller, data['image/crbtfw21.tlv'], data['image/crnv21.bin'])
     segments = validate_wlan(data['wlanmdsp.mbn'])
     return dict(bluetooth=controller, candidate_patch=revision, wlan_load_segments=segments,
-                board_selection='await WLFW board ID', firmware_uploaded=False)
+                board_candidate='bdf_j20g.bin', board_selection='await Surya WLFW capabilities and MSA',
+                board_verified=True, firmware_uploaded=False)
 
 
 if __name__ == '__main__':

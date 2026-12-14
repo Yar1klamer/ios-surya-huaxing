@@ -38,9 +38,10 @@ python tools/surya_radio.py research/live/radio research/live/radio/response.hex
 ~~~
 
 The radio directory should contain image/crbtfw21.tlv and image/crnv21.bin
-from the bluetooth partition, and wlanmdsp.mbn, bdwlan.bin and bdf_j20g.bin
+from the bluetooth partition, and wlanmdsp.mbn and bdf_j20g.bin
 from the modem partition's image directory. Only the exact measured files
-are accepted. Board data selection must wait for the WLFW capabilities reply.
+are accepted. The generic bdwlan.bin is an optional negative test fixture.
+Board data selection must wait for the WLFW capabilities reply.
 
 The XNU radio-bench profile requires patch 0115 and a RAM ADT without UFS.
 Open tools/surya-console.py with a fresh private log path before temporary
@@ -70,12 +71,33 @@ The Wi-Fi state machine starts at registration with a connected WLFW v1
 service. It checks transaction IDs, TLV lengths and the granted MSA regions.
 It stops at SR_CHECK_REGIONS until the platform driver has set up those
 regions. A real port must handle modem restart, timeouts and platform
-permissions before continuing. The next requests consume the MSA ready
-indication and the board ID in the capability reply. No board file is
-selected automatically. The caller must provide a matching board ID and a
-verified board file. Each of its five segments advances after a successful
-response. An empty calibration report and a FW_READY indication complete
-the exchange. The firmware may already be running at registration.
+permissions before continuing. The driver may request capabilities as soon
+as MSA_READY is acknowledged. The asynchronous MSA indication can arrive
+before, during or after the capabilities transaction. Both are required
+for board selection. Only HOST_CAP accepts the optional QMI error 94.
+
+The [Surya WLFW implementation](https://github.com/yavuzhanozyer/hakios-xnu-kernel/blob/ae9af139963fe6c27e048051e15ec48d6c98c966/devices/surya/drivers/wifi/hakios.wcn3990.c)
+reports chip 0x30214, family 0x4001 and missing board information on a
+different handset. Like [Linux ath10k](https://github.com/torvalds/linux/blob/master/drivers/net/wireless/ath/ath10k/qmi.c),
+the decoder represents absent board information as 0xff and also records
+whether it was explicit. This does not substitute a missing chip identity.
+The [SM7150 board database](https://github.com/sm7150-mainline/firmware-qcom-sm7150-ath10k/blob/792c716c85c06861c4d17bce5ec21fba7f0f7de6/board-2.json)
+maps that SNOC tuple and xiaomi_surya to bdf_j20g.bin. The local 26,328
+bytes matched that entry byte for byte. The platform supplies SHA-256
+computed on the exact buffer. The transport checks that digest before
+borrowing the buffer. No generic or Karna board fallback is allowed.
+
+Each of the five segments advances upon acknowledgment. After the empty
+calibration report and FW_READY, the caller can explicitly request SNOC
+configuration with sr_wifi_configure. A firmware instance already running
+at registration lacks this transaction history and cannot enter that path.
+The 559-byte WLAN_CFG message carries 12 pipe records, 21 service routes
+including the terminator, and 12 shadow registers. Transaction 12 was
+reconstructed independently from the Linux [SNOC tables](https://github.com/torvalds/linux/blob/master/drivers/net/wireless/ath/ath10k/snoc.c)
+and [WLFW message definitions](https://github.com/torvalds/linux/blob/master/drivers/net/wireless/ath/ath10k/qmi_wlfw_v01.c).
+Its byte-for-byte comparison passed. A successful configuration reply
+allows a mission-mode request. The state machine then waits for HTC. It
+does not touch DMA, change hardware state or report a network connection.
 
 The QRTR v1 wrapper accepts a WLFW 69/v1 announcement from the configured
 remote node, binds a single server, validates replies and drops pending

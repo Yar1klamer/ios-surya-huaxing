@@ -101,8 +101,9 @@ reject(struct sr_wifi *s, const uint8_t *p, size_t n)
 }
 
 static void
-wifi(int early, const uint8_t *board)
+wifi(int order, const uint8_t *board, const uint8_t *hash, const uint8_t *generic_hash)
 {
+	int early = order == 0;
 	struct sr_wifi s = {0};
 	uint8_t packet[25];
 	const uint8_t reg[] = {0,1,0,0x20,0,15,0, 0x10,1,0,1, 0x13,1,0,1,
@@ -125,7 +126,13 @@ wifi(int early, const uint8_t *board)
 	reject(&s, ok, sizeof(ok));
 	ok[1] = 2;
 	ok[3] = 0x34;
+	ok[10] = 1;
+	ok[12] = 93;
+	reject(&s, ok, sizeof(ok));
+	ok[12] = 94;
+	if (!early) ok[10] = ok[12] = 0;
 	assert(!sr_wifi_receive(&s, ok, sizeof(ok)));
+	ok[10] = ok[12] = 0;
 	assert(sr_wifi_request(&s, 3, packet, sizeof(packet)) == sizeof(msa));
 	assert(!memcmp(packet, msa, sizeof(msa)));
 	uint8_t rsp[] = {2,3,0,0x2d,0,37,0, 2,4,0,0,0,0,0, 3,27,0,2,
@@ -143,6 +150,17 @@ wifi(int early, const uint8_t *board)
 	assert(!sr_wifi_receive(&s, rsp, sizeof(rsp)));
 	assert(s.count == 2 && s.step == SR_CHECK_REGIONS && !s.pending);
 	assert(s.regions[0].secure && s.regions[1].address == 0x97580000);
+	/* Also replay Surya's reported 16 KiB + remaining 1008 KiB map. */
+	if (early) {
+		struct sr_wifi real = {.step=SR_MSA_INFO, .pending=3};
+		rsp[27] = 0x40; rsp[28] = 0;
+		rsp[32] = 0x40; rsp[33] = 0x50;
+		rsp[40] = 0xc0; rsp[41] = 0x0f;
+		assert(!sr_wifi_receive(&real, rsp, sizeof(rsp)));
+		assert(real.regions[0].size == 0x4000 && real.regions[1].address == 0x97504000 &&
+		    real.regions[1].size == 0xfc000 && !real.regions[1].secure);
+		s = real;
+	}
 	assert(!sr_wifi_request(&s, 4, packet, sizeof(packet)));
 	assert(!sr_wifi_regions_configured(&s));
 	assert(sr_wifi_request(&s, 4, packet, sizeof(packet)) == 7 && packet[3] == 0x2e);
@@ -150,21 +168,50 @@ wifi(int early, const uint8_t *board)
 	ok[3] = 0x2e;
 	if (early) assert(!sr_wifi_receive(&s, indication, sizeof(indication)));
 	assert(!sr_wifi_receive(&s, ok, sizeof(ok)));
-	if (!early) {
-		assert(s.step == SR_WAIT_MSA && !sr_wifi_request(&s, 5, packet, sizeof(packet)));
+	assert(s.step == SR_CAPABILITIES);
+	if (order == 1) assert(!sr_wifi_receive(&s, indication, sizeof(indication)));
+	assert(sr_wifi_request(&s, 5, packet, sizeof(packet)) == 7 && packet[3] == 0x24);
+	if (order == 2) assert(!sr_wifi_receive(&s, indication, sizeof(indication)));
+	uint8_t cap[43] = {2,5,0,0x24,0,25,0, 2,4,0,0,0,0,0,
+	    0x10,8,0,0x14,2,3,0,1,0x40,0,0, 0x11,4,0,0xff,0,0,0};
+	memcpy(cap+32, cap+14, 11);
+	cap[5] = 36;
+	reject(&s, cap, 43);
+	memcpy(cap+32, cap+25, 7);
+	cap[5] = 32;
+	reject(&s, cap, 39);
+	cap[5] = 25;
+	cap[15] = 7;
+	reject(&s, cap, 32);
+	cap[15] = 8;
+	if (order == 0 || order == 3) cap[5] = 18;
+	assert(!sr_wifi_receive(&s, cap, 7+cap[5]));
+	if (order == 3) {
+		assert(s.step == SR_WAIT_MSA && !sr_wifi_board_name(&s));
+		assert(!sr_wifi_request(&s, 6, packet, sizeof(packet)));
 		assert(!sr_wifi_receive(&s, indication, sizeof(indication)));
 	}
-	assert(sr_wifi_request(&s, 5, packet, sizeof(packet)) == 7 && packet[3] == 0x24);
-	uint8_t cap[] = {2,5,0,0x24,0,14,0, 2,4,0,0,0,0,0, 0x11,4,0,0x2a,0,0,0};
-	assert(!sr_wifi_receive(&s, cap, sizeof(cap)));
-	assert(s.step == SR_HAVE_BOARD && s.board == 0x2a);
+	reject(&s, indication, sizeof(indication));
+	assert(s.step == SR_HAVE_BOARD && s.board == 0xff && s.chip == 0x30214 && s.family == 0x4001);
+	assert(s.board_present == (order == 1 || order == 2));
+	assert(!strcmp(sr_wifi_board_name(&s), "bdf_j20g.bin"));
+	struct sr_wifi other = s;
+	other.chip = 0x140;
+	assert(!sr_wifi_board_name(&other) && sr_wifi_board(&other, board, SR_BDF_SIZE, hash) < 0);
+	other = s; other.family = 0;
+	assert(!sr_wifi_board_name(&other));
+	other = s; other.board = 42;
+	assert(!sr_wifi_board_name(&other));
+	other = s; other.chip_present = 0;
+	assert(!sr_wifi_board_name(&other));
 	static uint8_t wire[SR_BDF_PACKET + 1];
 	const uint8_t ready[] = {4,0,0,0x21,0,0,0};
-	assert(sr_wifi_board(&s, 41, board, SR_BDF_SIZE) < 0);
-	assert(sr_wifi_board(&s, 42, NULL, SR_BDF_SIZE) < 0);
-	assert(sr_wifi_board(&s, 42, board, SR_BDF_SIZE - 1) < 0);
-	assert(!sr_wifi_board(&s, 42, board, SR_BDF_SIZE));
-	assert(sr_wifi_board(&s, 42, board, SR_BDF_SIZE) < 0);
+	assert(sr_wifi_board(&s, board, SR_BDF_SIZE, generic_hash) < 0);
+	assert(sr_wifi_board(&s, board, SR_BDF_SIZE, NULL) < 0);
+	assert(sr_wifi_board(&s, NULL, SR_BDF_SIZE, hash) < 0);
+	assert(sr_wifi_board(&s, board, SR_BDF_SIZE - 1, hash) < 0);
+	assert(!sr_wifi_board(&s, board, SR_BDF_SIZE, hash));
+	assert(sr_wifi_board(&s, board, SR_BDF_SIZE, hash) < 0);
 	struct sr_wifi restart = s;
 	assert(sr_wifi_request(&restart, 9, wire, sizeof(wire)));
 	sr_wifi_reset(&restart);
@@ -198,6 +245,9 @@ wifi(int early, const uint8_t *board)
 	assert(!memcmp(packet, "\0\x0b\0\x26\0\4\0\1\1\0\0", 11));
 	ok[1] = 11;
 	ok[3] = 0x26;
+	ok[10] = 1; ok[12] = 94;
+	reject(&s, ok, sizeof(ok));
+	ok[10] = ok[12] = 0;
 	assert(!sr_wifi_receive(&s, ok, sizeof(ok)));
 	if (!early) {
 		assert(s.step == SR_WAIT_FW);
@@ -205,6 +255,40 @@ wifi(int early, const uint8_t *board)
 	}
 	assert(s.step == SR_FW_RUNNING);
 	reject(&s, ready, sizeof(ready));
+	/* No implicit transition from FW_READY to radio configuration. */
+	assert(!sr_wifi_request(&s, 12, wire, sizeof(wire)));
+	struct sr_wifi hot = {.step=SR_FW_RUNNING};
+	assert(sr_wifi_configure(&hot) < 0);
+	assert(!sr_wifi_configure(&s) && sr_wifi_configure(&s) < 0);
+	assert(!sr_wifi_request(&s, 12, NULL, sizeof(wire)));
+	struct sr_qrtr q = {.local=7, .port=42, .peer=9, .server=99, .wifi=s};
+	memset(wire, 0x5a, sizeof(wire));
+	for (unsigned i = 0; i < 592; ++i)
+		assert(!sr_qrtr_request(&q, 12, wire, i) && !q.wifi.pending && wire[32] == 0x5a);
+	assert(sr_qrtr_request(&q, 12, wire, 592) == 592);
+	assert(wire[591] == 0 && wire[592] == 0x5a && wire[20]+256*wire[21] == SR_WLAN_CONFIG_PACKET);
+	uint8_t *cfg = wire+32;
+	assert(!memcmp(cfg, "\0\x0c\0\x23\0\x28\2\x11\xf1\0\x0c", 11));
+	for (unsigned i = 0; i < 12; i++) assert(cfg[11+20*i] == i);
+	assert(!memcmp(cfg+251, "\x12\xfd\0\x15", 4));
+	assert(!memcmp(cfg+255+12*8, "\0\1\0\0\2\0\0\0\3\0\0\0", 12));
+	assert(!memcmp(cfg+255+12*9, "\0\1\0\0\1\0\0\0\2\0\0\0", 12));
+	assert(!memcmp(cfg+507, "\x13\x31\0\x0c\0\0\x3c\0", 8));
+	assert(!memcmp(cfg+555, "\x0b\0\x40\0", 4));
+	s = q.wifi;
+	sr_qrtr_disconnect(&q);
+	assert(!q.wifi.bdf_sent && !q.wifi.pending && !q.wifi.chip_present);
+	ok[1] = 12; ok[3] = 0x23;
+	ok[10] = 1; ok[12] = 94;
+	reject(&s, ok, sizeof(ok));
+	ok[10] = ok[12] = 0;
+	assert(!sr_wifi_receive(&s, ok, sizeof(ok)) && s.step == SR_WLAN_MODE);
+	assert(sr_wifi_request(&s, 13, packet, sizeof(packet)) == 14);
+	assert(!memcmp(packet, "\0\x0d\0\x22\0\7\0\1\4\0\0\0\0\0", 14));
+	reject(&s, ok, sizeof(ok));
+	ok[1] = 13; ok[3] = 0x22;
+	assert(!sr_wifi_receive(&s, ok, sizeof(ok)) && s.step == SR_WAIT_HTC);
+	assert(!sr_wifi_request(&s, 14, wire, sizeof(wire)) && sr_wifi_configure(&s) < 0);
 }
 
 static void
@@ -266,7 +350,10 @@ main(int argc, char **argv)
 	static uint8_t nv[4710] = {4,0x62,0x12,0};
 	static uint8_t boards[2][SR_BDF_SIZE];
 	for (unsigned i = 0; i < SR_BDF_SIZE; ++i) boards[0][i] = (uint8_t)(i ^ (i >> 8));
-	if (argc == 6) {
+	uint8_t hashes[2][32] = {{0}, {
+	    0x69,0x27,0xdf,0x83,0x5c,0x8b,0xe6,0x70,0x12,0xd3,0xf2,0xc1,0x90,0xeb,0x79,0xc6,
+	    0x2b,0xb6,0x33,0x6d,0x10,0x45,0x4f,0xe6,0x45,0xae,0x7f,0xd0,0x90,0x34,0x58,0x6d}};
+	if (argc == 8) {
 		FILE *fp = fopen(argv[1], "r");
 		assert(fp);
 		for (unsigned i = 0; i < sizeof(event); ++i) assert(fscanf(fp, "%hhx", event + i) == 1);
@@ -281,6 +368,9 @@ main(int argc, char **argv)
 			fp = fopen(argv[4 + i], "rb");
 			assert(fp && fread(boards[i], 1, SR_BDF_SIZE, fp) == SR_BDF_SIZE && fgetc(fp) == EOF);
 			fclose(fp);
+			assert(strlen(argv[6+i]) == 64);
+			for (unsigned j = 0; j < 32; ++j)
+				assert(sscanf(argv[6+i] + 2*j, "%2hhx", &hashes[i][j]) == 1);
 		}
 	} else assert(argc == 1);
 	struct sr_hci_version chip = {0};
@@ -292,8 +382,7 @@ main(int argc, char **argv)
 	patch[14] = 1;
 	struct sr_hci_transfer x = {0};
 	assert(sr_hci_start(&x, &chip, patch, sizeof(patch)) < 0 && x.stage == SR_HCI_IDLE);
-	wifi(0, boards[0]);
-	wifi(1, boards[1]);
+	for (int i = 0; i < 4; ++i) wifi(i, boards[1], hashes[1], hashes[0]);
 	route();
 	puts("WCN3990 protocol checks passed");
 	return 0;
