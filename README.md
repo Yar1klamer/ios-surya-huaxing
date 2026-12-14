@@ -14,6 +14,10 @@ The boot partition still holds Android, which expects F2FS on this unit.
 The installed HFSX volume needs another temporary GUI boot after a restart.
 Avoid Android system boot, factory reset and data formatting on this layout.
 
+The experimental [USB console and local recorder](docs/SURYA-USB-LOG.md)
+require a separate `gui-usb` boot with patch 0118. The verified 0115 GUI
+has USB disabled. Keep its known-working image for recovery via Fastboot.
+
 | Area | Evidence | Open work on Huaxing |
 |---|---|---|
 | CPU | Kernel 0115 booted [eight emulated CPUs via PSCI](docs/SURYA-QEMU.md) and reached the RAM disk PID 1 | Verify CPU acknowledgments and OSM votes on the handset |
