@@ -28,6 +28,51 @@ hci_version(const uint8_t *event, struct sr_hci_version *chip)
 }
 
 static void
+check_addr(const struct sr_hci_version *chip, const uint8_t *nvm, size_t size)
+{
+	struct sr_addr_check c = {0};
+	uint8_t q[4], event[14] = {4, 14, 10, 1, 9, 0x10, 0, [13] = 0x04};
+	size_t used;
+	assert(!sr_hci_read_addr(&c, chip, nvm, size, q, 3));
+	assert(!sr_hci_read_addr(&c, chip, nvm, size - 1, q, 4));
+	assert(sr_hci_addr_event(&c, event, 13, &used) == SR_ADDR_ERROR && !used);
+	for (int split = 0; split < 13; ++split) {
+		assert(sr_hci_read_addr(&c, chip, nvm, size, q, 4) == 4);
+		assert(!memcmp(q, "\1\11\20\0", 4));
+		assert(!sr_hci_read_addr(&c, chip, nvm, size, q, 4));
+		memcpy(event + 7, c.reference, 6);
+		event[3] = (uint8_t)split;
+		assert(sr_hci_addr_event(&c, event, split, &used) == SR_ADDR_PENDING);
+		assert(used == (size_t)split);
+		assert(sr_hci_addr_event(&c, event + split, 14 - split, &used) == SR_ADDR_NVM_DEFAULT);
+		assert(used == (size_t)(13 - split) && !c.reference && !c.used);
+	}
+	for (int i = 0; i < 7; ++i) {
+		if (i == 3) continue;
+		event[i] ^= 1;
+		assert(sr_hci_read_addr(&c, chip, nvm, size, q, 4) == 4);
+		assert(sr_hci_addr_event(&c, event, 14, &used) == SR_ADDR_ERROR);
+		assert(used == (size_t)i + 1 && !c.reference);
+		event[i] ^= 1;
+	}
+	for (unsigned i = 0; i < 3; ++i) {
+		assert(sr_hci_read_addr(&c, chip, nvm, size, q, 4) == 4);
+		if (i == 0) event[12] ^= 1;
+		else memset(event + 7, i == 1 ? 0 : 0xff, 6);
+		enum sr_addr_result result = i == 0 ? SR_ADDR_DISTINCT :
+		    i == 1 ? SR_ADDR_ZERO : SR_ADDR_ERASED;
+		assert(sr_hci_addr_event(&c, event, 14, &used) == result && used == 13);
+	}
+	uint8_t malformed[4710];
+	assert(size == sizeof(malformed));
+	for (unsigned i = 4; i < 12; ++i) {
+		memcpy(malformed, nvm, size);
+		malformed[i] ^= 0x80;
+		assert(!sr_hci_read_addr(&c, chip, malformed, size, q, 4));
+	}
+}
+
+static void
 fragment(const struct sr_hci_version *chip, const uint8_t *file, size_t size)
 {
 	uint8_t packet[249];
@@ -347,7 +392,8 @@ main(int argc, char **argv)
 {
 	uint8_t event[24] = {4,255,14,0,2,10,0,0,0,1,0,1,2,20,2,1,64,4,14,4,1,0,0,0};
 	static uint8_t patch[230260] = {1,0x70,0x83,3, [14]=3, [16]=10, [18]=1, [19]=2, [20]=2};
-	static uint8_t nv[4710] = {4,0x62,0x12,0};
+	static uint8_t nv[4710] = {4,0x62,0x12,0,2,18,0,0,2,0,6,0,
+	    [20]=1,2,3,4,5,6,3,0x48,0x12,0};
 	static uint8_t boards[2][SR_BDF_SIZE];
 	for (unsigned i = 0; i < SR_BDF_SIZE; ++i) boards[0][i] = (uint8_t)(i ^ (i >> 8));
 	uint8_t hashes[2][32] = {{0}, {
@@ -375,6 +421,7 @@ main(int argc, char **argv)
 	} else assert(argc == 1);
 	struct sr_hci_version chip = {0};
 	hci_version(event, &chip);
+	check_addr(&chip, nv, sizeof(nv));
 	fragment(&chip, patch, sizeof(patch));
 	fragment(&chip, nv, sizeof(nv));
 	transfer(&chip, patch, sizeof(patch), 3);

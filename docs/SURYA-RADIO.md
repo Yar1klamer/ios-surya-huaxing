@@ -67,6 +67,18 @@ after a controller reset. The tests replay the local firmware with simulated
 acknowledgments. Pin configuration, controller power, NVM configuration,
 UART flow control and baud changes still belong to the hardware driver.
 
+After reset the driver can issue Read BD_ADDR using sr_hci_read_addr
+with a zeroed sr_addr_check and verified, immutable crnv21.bin. Its type 4
+wrapper holds a 3627-byte Bluetooth section with 46 tags on this unit.
+The six bytes in tag 2 are the firmware default. Keep the NVM mapped
+until sr_hci_addr_event finishes or the caller clears the state on timeout.
+The reader checks H4 Command Complete for opcode 0x1009 and reports only
+zero, erased, matching default or distinct. Do not log the returned bytes.
+A distinct value still needs confirmation against the board identity.
+No address is written or published to iOS by this code. See the Linux
+[HCI layouts](https://github.com/torvalds/linux/blob/master/include/net/bluetooth/hci.h)
+and [Qualcomm default comparison](https://github.com/torvalds/linux/blob/master/drivers/bluetooth/btqca.c).
+
 The Wi-Fi state machine starts at registration with a connected WLFW v1
 service. It checks transaction IDs, TLV lengths and the granted MSA regions.
 It stops at SR_CHECK_REGIONS until the platform driver has set up those

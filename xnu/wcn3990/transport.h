@@ -21,6 +21,23 @@ size_t sr_hci_query(uint8_t *out, size_t capacity);
  * mismatch. Bytes after the event (including completion) stay with caller. */
 int sr_hci_receive(struct sr_hci_reader *reader, const uint8_t *data,
     size_t count, size_t *consumed, struct sr_hci_version *out);
+
+/* Read the controller identity after reset. The caller retains the verified
+ * immutable crnv21.bin until this exchange completes. Never log H4 bytes.
+ * A distinct value is only a candidate, not proof of a provisioned address. */
+enum sr_addr_result {
+	SR_ADDR_ERROR = -1, SR_ADDR_PENDING, SR_ADDR_ZERO, SR_ADDR_ERASED,
+	SR_ADDR_NVM_DEFAULT, SR_ADDR_DISTINCT
+};
+struct sr_addr_check {
+	const uint8_t *reference;
+	uint8_t used, nonzero, not_ff, differs;
+};
+size_t sr_hci_read_addr(struct sr_addr_check *check, const struct sr_hci_version *chip,
+    const uint8_t *nvm, size_t size, uint8_t *out, size_t capacity);
+enum sr_addr_result sr_hci_addr_event(struct sr_addr_check *check,
+    const uint8_t *data, size_t count, size_t *consumed);
+
 /* Frame a single fragment from an already verified firmware file. */
 size_t sr_hci_fragment(const struct sr_hci_version *chip, const uint8_t *file,
     size_t size, size_t offset, uint8_t *out, size_t capacity);

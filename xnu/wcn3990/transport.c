@@ -85,6 +85,78 @@ valid_tlv(const struct sr_hci_version *chip, const uint8_t *file, size_t size)
 	return 1;
 }
 
+/* Qualcomm crnv21 contains a type-4 wrapper, BT tags (2) and a second
+ * section (3). Only tag 2 of the BT section is the firmware default. */
+static const uint8_t *
+default_address(const uint8_t *nvm, size_t size)
+{
+	if (size < 12 || nvm[0] != 4 || nvm[4] != 2) return NULL;
+	size_t end = 8 + (get32(nvm + 4) >> 8);
+	if (end > size - 4 || nvm[end] != 3 ||
+	    (get32(nvm + end) >> 8) != size - end - 4) return NULL;
+	const uint8_t *addr = NULL;
+	for (size_t pos = 8; pos < end;) {
+		if (end - pos < 12) return NULL;
+		unsigned id = get16(nvm + pos), len = get16(nvm + pos + 2);
+		pos += 12;
+		if (len > end - pos) return NULL;
+		if (id == 2) {
+			if (len != 6 || addr) return NULL;
+			addr = nvm + pos;
+		}
+		pos += len;
+	}
+	return addr;
+}
+
+size_t
+sr_hci_read_addr(struct sr_addr_check *c, const struct sr_hci_version *chip,
+    const uint8_t *nvm, size_t size, uint8_t *out, size_t capacity)
+{
+	if (!c || c->reference || !chip || !out || capacity < 4 ||
+	    !valid_tlv(chip, nvm, size)) return 0;
+	const uint8_t *addr = default_address(nvm, size);
+	if (!addr) return 0;
+	*c = (struct sr_addr_check){.reference = addr};
+	out[0] = 1;
+	put16(out + 1, 0x1009);
+	out[3] = 0;
+	return 4;
+}
+
+enum sr_addr_result
+sr_hci_addr_event(struct sr_addr_check *c, const uint8_t *data, size_t count,
+    size_t *consumed)
+{
+	/* H4 event, Command Complete, length, command credits, opcode, status.
+	 * Command credits are transport state and can vary independently. */
+	static const uint8_t prefix[] = {4, 0x0e, 10, 0, 9, 0x10, 0};
+	*consumed = 0;
+	if (!c || !c->reference || c->used >= 13) return SR_ADDR_ERROR;
+	while (*consumed < count) {
+		uint8_t b = data[(*consumed)++];
+		unsigned i = c->used++;
+		if (i < sizeof(prefix)) {
+			if (i != 3 && b != prefix[i]) {
+				*c = (struct sr_addr_check){0};
+				return SR_ADDR_ERROR;
+			}
+			continue;
+		}
+		c->nonzero |= b != 0;
+		c->not_ff |= b != 0xff;
+		c->differs |= b != c->reference[i - sizeof(prefix)];
+		if (c->used == 13) {
+			enum sr_addr_result result = !c->nonzero ? SR_ADDR_ZERO :
+			    !c->not_ff ? SR_ADDR_ERASED : !c->differs ?
+			    SR_ADDR_NVM_DEFAULT : SR_ADDR_DISTINCT;
+			*c = (struct sr_addr_check){0};
+			return result;
+		}
+	}
+	return SR_ADDR_PENDING;
+}
+
 size_t
 sr_hci_fragment(const struct sr_hci_version *chip, const uint8_t *file,
     size_t size, size_t offset, uint8_t *out, size_t capacity)
