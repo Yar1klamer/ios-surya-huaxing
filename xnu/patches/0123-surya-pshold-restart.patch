@@ -1,0 +1,193 @@
+diff --git a/bsd/dev/surya_osm.c b/bsd/dev/surya_osm.c
+index 75cf9af..d31b8d7 100644
+--- a/bsd/dev/surya_osm.c
++++ b/bsd/dev/surya_osm.c
+@@ -21,13 +21,13 @@ extern void surya_gpu_pt_diagnostic(void);
+ extern void surya_radio_probe(void);
+ extern void surya_radio_observe(void);
+ extern bool surya_pon_prepare(void);
+-extern bool surya_pon_bootloader(void);
++extern bool surya_pon_restart(vm_offset_t pshold);
+ extern bool surya_lab_flush(void);
+ extern bool surya_usb_attached(void);
+ void surya_lab_request(void);
+ void surya_lab_finish(void);
+ 
+-static vm_offset_t lab_imem;
++static vm_offset_t lab_imem, lab_pshold;
+ static unsigned lab_armed, lab_requested, lab_shutdown;
+ static int lab_seconds;
+ 
+@@ -35,16 +35,17 @@ static bool
+ lab_prepare(void)
+ {
+ 	lab_imem = ml_io_map(0x146a8000, 0x4000);
+-	return lab_imem && surya_pon_prepare();
++	/* Huaxing FDT /soc/restart@c264000, reg-names[0] = pshold-base. */
++	lab_pshold = ml_io_map(0x0c264000, 0x4000);
++	if (!lab_imem || !lab_pshold || !surya_pon_prepare()) return false;
++	printf("SURYA LAB: PS_HOLD mapped\n");
++	return true;
+ }
+ 
+ static void
+ lab_reset(void)
+ {
+-	if (!lab_imem || !surya_pon_bootloader()) {
+-		printf("SURYA LAB: reset refused, no verified PON reason\n");
+-		return;
+-	}
++	if (!lab_imem || !lab_pshold) return;
+ 	volatile uint32_t *reason = (volatile uint32_t *)(lab_imem + 0x265c);
+ 	*reason = 0x77665500u;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+@@ -52,11 +53,12 @@ lab_reset(void)
+ 		printf("SURYA LAB: IMEM readback failed\n");
+ 		return;
+ 	}
+-	register uint64_t x0 __asm__("x0") = 0x84000009u; /* PSCI SYSTEM_RESET */
+-	__asm__ volatile("dsb sy; smc #0" : "+r"(x0) : :
+-	    "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
+-	    "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
+-	printf("SURYA LAB: reset returned without restarting\n");
++	/* PSCI SYSTEM_RESET returned on the actual POCO. Use msm-poweroff's
++	 * PS_HOLD path after both reason registers have been verified. */
++	if (!surya_pon_restart(lab_pshold))
++		printf("SURYA LAB: PON verification failed, reset withheld\n");
++	else
++		printf("SURYA LAB: PS_HOLD returned without restarting\n");
+ }
+ 
+ /* Called after the normal BSD sync, process exit and unmount sequence. */
+@@ -173,7 +175,7 @@ surya_osm_start(void)
+ 	(void)PE_parse_boot_argn("suryabench", &bench, sizeof(bench));
+ 	(void)PE_parse_boot_argn("ufsrw", &rw, sizeof(rw));
+ 	if (mode != 1 && mode != 2) return;
+-	/* Only the RAM test may schedule a reset. Never reset a mounted writable root. */
++	/* RAM can reset directly. Lab GUI must first complete BSD shutdown. */
+ 	char root[32] = {0};
+ 	(void)PE_parse_boot_argn("rd", root, sizeof(root));
+ 	bool test = bench == 1 && !rw && !strcmp(root, "md0");
+@@ -204,7 +206,7 @@ surya_osm_start(void)
+ 		}
+ 		return;
+ 	}
+-	/* As in shim/shim.c, ask ABL for fastboot on the next warm boot. */
++	/* As in shim/shim.c, ask ABL for fastboot on the next boot. */
+ 	static int channel;
+ 	if (!lab_prepare()) {
+ 		printf("SURYA LAB: bootloader return unavailable, RAM test stopped\n");
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 489e023..af3df31 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -3,7 +3,7 @@
+  * See hw-report.md: volume-up is PM6150L SID 4, NOT PM6150 SID 0.
+  * PMIC access is READ ONLY for the keys: the MMIO writes of the key poller
+  * issue EXT_READL on an observer channel. SURYA also has a backlight
+- * switch and a checked bootloader reason for the lab profile only.
++ * switch and a checked PM6150 restart for the lab profile only.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -283,11 +283,12 @@ keys_wled_put(uint8_t reg, uint8_t value)
+ /* Huaxing FDT: PM6150 SID 0 power-on@800, system-reset and
+  * store-hard-reset-reason. Xiaomi qpnp-power-on.c: GEN2_PRIMARY stores
+  * PON_RESTART_REASON_BOOTLOADER (2) in SOFT_RB_SPARE bits [7:1].
+- * No reset-type, PS_HOLD, key, rail or alarm configuration changes. */
++ * The only other PON controls used here are the PS_HOLD type and enable
++ * for the last step of lab restart. No key, rail or alarm changes. */
+ static uint16_t lab_pon = KEYS_NO_APID;
+ static vm_offset_t lab_chnl;
+ bool surya_pon_prepare(void);
+-bool surya_pon_bootloader(void);
++bool surya_pon_restart(vm_offset_t pshold);
+ 
+ static bool
+ lab_pon_matches(void)
+@@ -309,27 +310,75 @@ surya_pon_prepare(void)
+ 	uint32_t count = keys_rd(keys_core, 4) & 0x7ffu;
+ 	if (!count || count > 512) return false;
+ 	lab_pon = keys_find_apid(8, count);
+-	uint8_t type = 0, spare;
++	uint8_t type = 0, spare, ctrl, enable;
+ 	if (!lab_pon_matches() || !keys_read(lab_pon, 0x805, &type) ||
+-	    type != 4 || !keys_read(lab_pon, 0x88f, &spare)) {
++	    type != 4 || !keys_read(lab_pon, 0x88f, &spare) ||
++	    !keys_read(lab_pon, 0x85a, &ctrl) || !keys_read(lab_pon, 0x85b, &enable)) {
+ 		printf("SURYA LAB: PON unavailable subtype=%u\n", type);
+ 		return false;
+ 	}
++	printf("SURYA LAB: PON PS_HOLD type=%u enabled=%u\n", ctrl & 15u, enable >> 7);
+ 	lab_chnl = ml_io_map(KEYS_CHNLS_PA + 0x10000u * lab_pon, 0x1000);
+ 	return lab_chnl != 0;
+ }
+ 
++/* Called under keys_spmi_lock. All three are byte registers on SID 0. */
++static bool
++lab_put(uint8_t reg, uint8_t value)
++{
++	uint8_t check;
++	return (reg == 0x5a || reg == 0x5b || reg == 0x8f) &&
++	    keys_put_locked(lab_chnl, reg, value) &&
++	    keys_read_unlocked(lab_pon, 0x800u | reg, &check) && check == value;
++}
++
++/* GEN2_PRIMARY: preserve unrelated bits, allow the reset circuit ten
++ * sleep clocks + margin before programming the hard reset action.
++ * See Xiaomi surya-q-oss qpnp_pon_reset_config. Never assert PS_HOLD
++ * on an SPMI error. Restore changed fields if handoff fails. */
++static bool
++lab_hard_reset(void)
++{
++	uint8_t ctrl, enable, spare;
++	if (!keys_read_unlocked(lab_pon, 0x85a, &ctrl) ||
++	    !keys_read_unlocked(lab_pon, 0x85b, &enable) ||
++	    !keys_read_unlocked(lab_pon, 0x88f, &spare)) return false;
++	uint8_t wanted = (spare & 1u) | (2u << 1);
++	uint8_t hard = (ctrl & 0xf0u) | 7u;
++	bool change = ctrl != hard || !(enable & 0x80u);
++	if (change) {
++		if (!lab_put(0x5b, enable & 0x7fu)) {
++			(void)lab_put(0x5b, enable);
++			return false;
++		}
++		delay(500);
++		if (!lab_put(0x5a, hard) || !lab_put(0x5b, enable | 0x80u)) goto restore;
++	}
++	if (spare == wanted || lab_put(0x8f, wanted)) return true;
++	(void)lab_put(0x8f, spare);
++restore:
++	if (change) {
++		if (lab_put(0x5b, enable & 0x7fu)) {
++			delay(500);
++			(void)lab_put(0x5a, ctrl);
++		}
++		(void)lab_put(0x5b, enable);
++	}
++	return false;
++}
++
+ bool
+-surya_pon_bootloader(void)
++surya_pon_restart(vm_offset_t pshold)
+ {
+-	if (!lab_chnl || !lab_pon_matches()) return false;
+-	bool ok = false;
+-	uint8_t spare, check;
++	if (!pshold || !lab_chnl || !lab_pon_matches()) return false;
+ 	lck_mtx_lock(&keys_spmi_lock);
+-	if (keys_read_unlocked(lab_pon, 0x88f, &spare)) {
+-		uint8_t wanted = (spare & 1u) | (2u << 1);
+-		ok = (spare == wanted || keys_put_locked(lab_chnl, 0x8f, wanted)) &&
+-		    keys_read_unlocked(lab_pon, 0x88f, &check) && check == wanted;
++	bool ok = lab_hard_reset();
++	if (ok) {
++		/* Do not allow a concurrent key poll during deassertion. */
++		__asm__ volatile("dsb sy" ::: "memory");
++		*(volatile uint32_t *)pshold = 0;
++		__asm__ volatile("dsb sy" ::: "memory");
++		delay(100000);
+ 	}
+ 	lck_mtx_unlock(&keys_spmi_lock);
+ 	return ok;

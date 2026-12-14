@@ -11,6 +11,56 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class LabKernelTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which('cc'), 'host compiler required')
+    def test_pshold_configuration_and_faults(self):
+        source = (ROOT / 'xnu/patches/0123-surya-pshold-restart.patch').read_text(encoding='utf-8')
+        added = '\n'.join(line[1:] for line in source.splitlines()
+                          if line.startswith(('+', ' ')) and not line.startswith('+++'))
+        code = added[added.index('static bool\nlab_put('):added.index('bool\nsurya_pon_restart(vm_offset_t pshold)\n{')]
+        c = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+static unsigned lab_pon = 200, lab_chnl = 9, step, fail, nwrite, settle;
+static uint8_t reg[256];
+static void delay(unsigned us) { assert(us >= 500); settle++; }
+static bool keys_read_unlocked(unsigned apid, unsigned addr, uint8_t *out) {
+    assert(apid == 200 && (addr == 0x85a || addr == 0x85b || addr == 0x88f));
+    if (++step == fail) return false;
+    *out = reg[addr & 255]; return true;
+}
+static bool keys_put_locked(unsigned channel, unsigned addr, uint8_t val) {
+    assert(channel == 9 && (addr == 0x5a || addr == 0x5b || addr == 0x8f));
+    if (++step == fail) return false;
+    if (addr == 0x5a) assert(!(reg[0x5b] & 128) && settle);
+    if (addr == 0x5b) settle = 0;
+    nwrite++; reg[addr] = val; return true;
+}
+''' + code + r'''
+int main(void) {
+    assert(!lab_put(0x10, 0) && !step);
+    for (unsigned i = 0; i < 256; i++) {
+        reg[0x5a] = i; reg[0x5b] = i ^ 0x80; reg[0x8f] = i;
+        assert(lab_hard_reset());
+        assert(reg[0x5a] == ((i & 240) | 7));
+        assert(reg[0x5b] == (i | 128) && reg[0x8f] == (4 | (i & 1)));
+        nwrite = 0; assert(lab_hard_reset() && !nwrite);
+    }
+    for (fail = 1; fail <= 11; fail++) {
+        step = 0; reg[0x5a] = 0xb4; reg[0x5b] = 0x81; reg[0x8f] = 1;
+        assert(!lab_hard_reset());
+        assert(reg[0x5a] == 0xb4 && reg[0x5b] == 0x81 && reg[0x8f] == 1);
+    }
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            src, exe = Path(tmp) / 'pon.c', Path(tmp) / 'pon.exe'
+            src.write_text(c, encoding='utf-8')
+            subprocess.run(['cc', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', src,
+                            '-o', exe], check=True)
+            subprocess.run([exe], check=True, timeout=5)
+
+    @unittest.skipUnless(shutil.which('cc'), 'host compiler required')
     def test_pon_and_line_coding(self):
         source = (ROOT / 'xnu/patches/0122-surya-fastboot-cycle.patch').read_text(encoding='utf-8')
         added = '\n'.join(line[1:] for line in source.splitlines()
