@@ -13,6 +13,7 @@ p.add_argument('adt', type=Path)
 p.add_argument('out', type=Path)
 p.add_argument('--diagnostic', action='store_true', help='tee selected daemon stderr from /dev/null to console')
 p.add_argument('--gui', action='store_true', help='clean GUI boot: mute console on first frame present and set sweetfb_hz=30')
+p.add_argument('--gui-usb', action='store_true', help='GUI plus an output-only USB console (0118)')
 p.add_argument('--osm', action='store_true', help='GUI with SM7150 cluster frequency votes (patch 0112)')
 p.add_argument('--touch-diagnostic', action='store_true', help='enable touch with visible console diagnostics')
 
@@ -28,7 +29,9 @@ p.add_argument('--gpu-core-stage', type=int, default=0, help='G3: run the 3D cor
 p.add_argument('--zap-dir', type=Path, help='directory with the pinned a615_zap.mdt and a615_zap.b02')
 
 a = p.parse_args()
-if a.osm:
+if a.gui_usb and (a.osm or a.gui):
+    p.error('--gui-usb is a separate profile')
+if a.osm or a.gui_usb:
     a.gui = True
 if a.gpu_core_stage:
     if a.gpu_core_stage not in surya.GPU_CORE_STAGES:
@@ -52,6 +55,10 @@ elif a.gpu_table_diagnostic:
     cmdline = surya.APPLE_GPU_PT_CMDLINE
 elif a.touch_diagnostic:
     cmdline = surya.APPLE_TOUCH_CMDLINE
+elif a.gui_usb:
+    if surya.USB_GUI_MARKER not in kernel:
+        raise SystemExit('GUI USB logging needs patch 0118 in the kernel')
+    cmdline = surya.APPLE_USB_CMDLINE
 elif a.osm:
     if b'SURYA OSM: online=' not in kernel:
         raise SystemExit('kernel lacks SURYA OSM support')

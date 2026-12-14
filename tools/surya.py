@@ -35,6 +35,10 @@ APPLE_GUI_CMDLINE = ('debug=0xc serial=3 cpus=1 keepsyms=1 -noprogress '
                      'launchd_unsecure_cache=1 wdt=-1 sweetfb_noconsole=1 sweetfb_hz=30 '
                      'sweettouch=1 sweetkeys=1 sweetusb=0 sweetbattery=0 sweetlog=0')
 APPLE_OSM_CMDLINE = APPLE_GUI_CMDLINE + ' suryaosm=2'
+# Explicit, output-only CDC ACM. No persistent block logger or bench timer.
+APPLE_USB_CMDLINE = (APPLE_GUI_CMDLINE.replace('sweetusb=0', 'sweetusb=3') +
+                     ' suryaconsole=1 sweetnull=SpringBoard,backboardd,wifid,bluetoothd')
+USB_GUI_MARKER = b'SURYA GUI: USB console enabled, disk logging off'
 # Visible touch bring-up without daemon stderr flooding or console muting.
 APPLE_TOUCH_CMDLINE = (APPLE_GUI_CMDLINE.replace('sweetfb_noconsole=1', 'sweetfb_noconsole=0') +
                        ' suryatouchreport=1')
@@ -230,7 +234,7 @@ def validate_payload(blob, *, target=None):
     validate_memory(base, size)
     cmd = blob[0x48:mkpayload.SEG_TABLE].split(b'\0', 1)[0].decode('ascii')
     if apple_root:
-        allowed_cmdlines = (APPLE_CMDLINE, APPLE_DIAGNOSTIC_CMDLINE, APPLE_GUI_CMDLINE,
+        allowed_cmdlines = (APPLE_CMDLINE, APPLE_DIAGNOSTIC_CMDLINE, APPLE_GUI_CMDLINE, APPLE_USB_CMDLINE,
                             APPLE_OSM_CMDLINE, APPLE_TOUCH_CMDLINE, APPLE_GPU_PT_CMDLINE,
                             APPLE_GPU_ZAP_CMDLINE) + APPLE_GPU_CORE_CMDLINES
     else:
@@ -246,6 +250,8 @@ def validate_payload(blob, *, target=None):
         raise ValueError('QEMU only supports the RAM disk')
     if 'suryabench=1' in cmd and ufs_nodes:
         raise ValueError('the RAM diagnostic requires a tree without storage')
+    if 'suryaconsole=1' in cmd and USB_GUI_MARKER not in blob[mkpayload.SEG_TABLE + count * 32:off]:
+        raise ValueError('GUI USB logging needs patch 0118 in the kernel')
     touch_chosen = child(root, 'chosen')
     gpu_bench = not apple_root and with_cpus(cmd, 1) == GPU_BENCH_CMDLINE
     gmu = touch_chosen.prop('surya-gmu-firmware')

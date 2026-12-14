@@ -137,6 +137,26 @@ class SuryaTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             surya.validate_payload(bad)
 
+    def test_gui_usb_explicitly_requires_live_console_kernel(self):
+        blob = payload(apple=True)
+        cmd = surya.APPLE_USB_CMDLINE.encode()
+        self.assertLess(len(cmd), mkpayload.BOOT_LINE_LENGTH)
+        blob[mkpayload.CMDLINE:mkpayload.SEG_TABLE] = cmd.ljust(mkpayload.BOOT_LINE_LENGTH, b'\0')
+        with self.assertRaisesRegex(ValueError, '0118'):
+            surya.validate_payload(blob)
+        off = mkpayload.SEG_TABLE + 64
+        blob[off:off + len(surya.USB_GUI_MARKER)] = surya.USB_GUI_MARKER
+        self.assertEqual(surya.validate_payload(blob, target='phone')['stage'], 'apple-root')
+        self.assertIn(b'sweetusb=3', cmd)
+        self.assertIn(b'sweetlog=0', cmd)
+        self.assertNotIn(b'suryabench', cmd)
+        self.assertNotIn(b'suryaosm', cmd)
+        self.assertIn('sweetusb=0', surya.APPLE_GUI_CMDLINE)
+        for old, new in ((b'sweetusb=3', b'sweetusb=2'), (b'sweetlog=0', b'sweetlog=1'),
+                         (b'suryaconsole=1', b'suryaconsole=0')):
+            with self.assertRaises(ValueError):
+                surya.validate_payload(blob.replace(old, new))
+
     def test_touch_diagnostic_enables_only_touch_and_visible_console(self):
         b = payload(apple=True)
         cmd = surya.APPLE_TOUCH_CMDLINE.encode()
