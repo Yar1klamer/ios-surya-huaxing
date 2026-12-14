@@ -1,13 +1,29 @@
+import contextlib
+import io
 import runpy
 import struct
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 q = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'tools' / 'qemu-sweet.py'))
 
 
 class QemuConsoleTests(unittest.TestCase):
+    def test_instruction_counting_rejects_unsupported_shifts(self):
+        for value in ('-1', '7', 'auto'):
+            errors = io.StringIO()
+            with patch('sys.argv', ['qemu-sweet.py', '--icount-shift', value, '--check-env']), \
+                    contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as exc:
+                q['main']()
+            self.assertEqual(exc.exception.code, 2)
+            self.assertIn('--icount-shift', errors.getvalue())
+
+    def test_incomplete_frame_does_not_override_panic(self):
+        self.assertEqual(q['screen_result']('SWEET init: still alive', 17)['status'], 'incomplete_decode')
+        self.assertEqual(q['screen_result']('panic(cpu 1 caller ...', 17)['status'], 'panic')
+
     def test_ring_position(self):
         unwrap = q['unwrap_console']
         self.assertEqual(unwrap(0, b'data'), b'')

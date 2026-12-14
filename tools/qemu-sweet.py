@@ -286,6 +286,8 @@ def main():
     ap.add_argument('--cpu', default='cortex-a76', help='QEMU CPU model (default: cortex-a76)')
     ap.add_argument('--smp', type=int, default=1, choices=range(1, 9),
                     help='active guest CPUs (SMC uses Aff1, compact HVC needs patch 0116)')
+    ap.add_argument('--icount-shift', type=int, choices=range(0, 7), metavar='0..6',
+                    help='use a single TCG thread and virtual time of 2^N ns per guest instruction')
     ap.add_argument('--kernel', help='matching unstripped kernel, for exact framebuffer text decoding (uses llvm-nm)')
     ap.add_argument('--fail-on-panic', action='store_true', help='exit 2 for a visible panic, 3 for incomplete/blank decoding; requires --kernel')
     ap.add_argument('--require-init', action='store_true',
@@ -371,6 +373,8 @@ def main():
            '-device', f'loader,file={out}/ram.bin,addr={phys_base:#x},force-raw=on',
            '-device', f'loader,file={out}/stub.bin,addr={STUB_PA:#x},force-raw=on',
            '-device', f'loader,addr={STUB_PA:#x},cpu-num=0']
+    if a.icount_shift is not None:
+        cmd += ['-accel', 'tcg,thread=single', '-icount', f'shift={a.icount_shift},sleep=on']
     if a.gdb:
         cmd += ['-S', '-gdb', 'tcp::1234']
 
@@ -428,6 +432,8 @@ def main():
         else:
             print(f'qemu exited early: {p.returncode}', file=sys.stderr)
 
+        if a.icount_shift is not None:
+            result['icount_shift'] = a.icount_shift
         open(f'{out}/result.json', 'w').write(json.dumps(result, indent=2) + '\n')
         print(json.dumps(result), file=sys.stderr)
         print(f'{out}/fb.png  {out}/regs.txt  {out}/qemu.log', file=sys.stderr)

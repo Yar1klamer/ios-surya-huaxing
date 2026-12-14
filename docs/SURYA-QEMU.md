@@ -29,6 +29,16 @@ summary, md0, the test PID 1 and at least one heartbeat. Panic text in the
 kernel console or on the decoded screen causes failure. A wrapped console
 can lose early evidence. The snapshot alone can miss earlier events.
 
+For a second timing check on a busy host, append `--icount-shift 1`.
+This selects [single-threaded TCG and instruction counting](https://www.qemu.org/docs/master/system/invocation.html)
+with idle sleep enabled. Each emulated instruction accounts for two
+nanoseconds of virtual time. The allowed range is 0 through 6. Keep the
+default run for comparison. Single-threaded TCG changes CPU interleaving
+and cannot establish concurrent timing on real hardware. The option only
+changes the emulator. It leaves the kernel, guest clock checks and panic
+and screen decoding criteria intact. The run records `icount_shift` in
+`result.json` whenever this option is used.
+
 This tests the kernel and the RAM disk. It cannot verify the phone's clock
 controllers, power rails, Adreno, radio or Apple graphical environment.
 The SMC fixture uses the same CPU affinity numbers as the phone and
