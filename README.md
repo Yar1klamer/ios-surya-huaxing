@@ -23,8 +23,8 @@ a fallback for Fastboot. Its USB console is disabled.
 |---|---|---|
 | CPU | Huaxing 0118 initialized all six requested CPUs with SGI1 verified. [QEMU](docs/SURYA-QEMU.md) reached PID 1 with eight CPUs | Verify cluster frequencies and test eight physical cores separately |
 | Adreno 618 | [Command and memory model](tests/test_surya_submission.py) checks submission and stop conditions | Check the GPU marker on hardware. Graphics still use the CPU. Metal acceleration remains unavailable |
-| Wi-Fi | [WLFW message tests](docs/SURYA-RADIO.md) through board identification | Modem, QRTR, memory setup, network driver and association |
-| Bluetooth | Recovery returned the WCN3990 ROM version. The host verified firmware framing | XNU power, UART, firmware transfer and pairing |
+| Wi-Fi | [Host tests](docs/SURYA-RADIO.md) for QRTR v1 and WLFW through board data transfer and firmware-ready indication | Modem startup, GLINK, memory setup, network driver and association |
+| Bluetooth | Recovery returned the WCN3990 ROM version. Host tests cover firmware segments and acknowledgments | XNU power, UART, controller initialization, device identity and pairing |
 
 The [RAM diagnostics](docs/SURYA-BENCH.md) are separate hardware tests.
 See [graphics bring-up](docs/graphics-bringup.md) for the earlier graphics work.

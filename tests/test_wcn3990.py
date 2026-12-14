@@ -18,7 +18,7 @@ class Wcn3990Tests(unittest.TestCase):
                             '-o', exe], check=True)
             blobs = ROOT / 'research/live/radio'
             fixture = [blobs / 'response.hex', blobs / 'image/crbtfw21.tlv',
-                       blobs / 'image/crnv21.bin']
+                       blobs / 'image/crnv21.bin', blobs / 'bdwlan.bin', blobs / 'bdf_j20g.bin']
             commands = [[exe]]
             if all(p.is_file() for p in fixture):
                 commands.append([exe, *fixture])

@@ -2,6 +2,13 @@
 
 ## What has been measured
 
+The 0118 GUI log from the physical POCO shows bluetoothd failing to
+find the Bluetooth device-tree service and rejecting an all-zero address.
+It repeatedly reports no Bluetooth device. No wifid output appeared in
+the selected /dev/null stream during initial observation. Absence of
+messages alone cannot establish whether a process is running. No address
+has been invented or copied from another phone.
+
 The recovery kernel on this Huaxing unit bound the ICNSS driver to
 0x18800000 and the Bluetooth driver to the WCN3990 power node. A version
 request through ttyHS0 returned product 10, ROM 0x0201, SoC 0x40010214 and
@@ -49,10 +56,15 @@ into the eventual UART and QRTR drivers. It is currently tested separately
 from the boot kernel. It sends nothing to hardware.
 
 The HCI reader consumes exactly one WCN3990 version event, even when split
-across FIFO reads. Process command completion separately. Validate both
-firmware files with `tools/surya_radio.py` before using the fragment encoder.
-It frames up to 243 bytes per command. The controller's acknowledgment mode,
-flow control and baud changes still belong to the UART driver.
+across FIFO reads. Process version command completion separately. Validate
+both firmware files with `tools/surya_radio.py` before starting a transfer.
+The transport emits up to 243 bytes per frame. Mode 3 in the verified patch
+suppresses intermediate events but requires the final vendor result.
+The NVM path expects vendor and command-complete events for each segment.
+The caller must report actual UART drain, abort on timeout and reinitialize
+after a controller reset. The tests replay the local firmware with simulated
+acknowledgments. Pin configuration, controller power, NVM configuration,
+UART flow control and baud changes still belong to the hardware driver.
 
 The Wi-Fi state machine starts at registration with a connected WLFW v1
 service. It checks transaction IDs, TLV lengths and the granted MSA regions.
@@ -60,7 +72,19 @@ It stops at SR_CHECK_REGIONS until the platform driver has set up those
 regions. A real port must handle modem restart, timeouts and platform
 permissions before continuing. The next requests consume the MSA ready
 indication and the board ID in the capability reply. No board file is
-selected automatically. A running firmware is reported separately.
+selected automatically. The caller must provide a matching board ID and a
+verified board file. Each of its five segments advances after a successful
+response. An empty calibration report and a FW_READY indication complete
+the exchange. The firmware may already be running at registration.
+
+The QRTR v1 wrapper accepts a WLFW 69/v1 announcement from the configured
+remote node, binds a single server, validates replies and drops pending
+state on server removal or BYE. It expects one complete GLINK packet at
+a time. The lower layer must handle link startup, HELLO and flow control.
+SMEM host IDs and QRTR node addresses occupy different namespaces.
+Calling `sr_qrtr_disconnect` on link reset releases the borrowed BDF reference.
+Kernel 0121 can inspect the GLINK indices in the separate gui-observe
+profile. That snapshot does not read the payloads or send requests.
 
 Run `python -m unittest discover -s tests -p test_wcn3990.py -v` with a
 host C compiler and Clang. When the three local Bluetooth files are present
@@ -77,6 +101,10 @@ No AP association, Bluetooth pairing or user-space radio support has been
 demonstrated.
 
 ## References
+
+- [Linux GLINK transport descriptors](https://github.com/torvalds/linux/blob/master/drivers/rpmsg/qcom_glink_smem.c)
+- [QRTR v1 header layout](https://github.com/torvalds/linux/blob/master/net/qrtr/af_qrtr.c)
+- [QRTR control frames](https://github.com/torvalds/linux/blob/master/include/uapi/linux/qrtr.h)
 
 - [Xiaomi clock controller](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/surya-q-oss/drivers/clk/qcom/gcc-sdmmagpie.c)
 - [Linux WCN3990 UART power sequence](https://github.com/torvalds/linux/blob/master/drivers/bluetooth/hci_qca.c)
