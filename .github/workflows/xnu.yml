@@ -29,7 +29,8 @@ on:
       - ".github/workflows/xnu.yml"
 
 concurrency:
-  group: xnu-${{ github.ref }}
+  # A fallback build must not cancel an Arm build waiting for a runner.
+  group: xnu-${{ github.ref }}${{ (inputs.build_runner == 'macos-15-intel' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[xnu-intel]'))) && '-intel' || '' }}
   cancel-in-progress: true
 
 env:
@@ -42,8 +43,8 @@ env:
 jobs:
   build:
     # Patch 0111 supplies the IORPC.kernelContent field used by Xcode 16 iig.
-    # Keep pushes on the host used for the last successful SURYA kernel.
-    runs-on: ${{ inputs.build_runner || 'macos-15' }}
+    # Default to Arm. A push tagged [xnu-intel] uses the alternate pool.
+    runs-on: ${{ inputs.build_runner || (github.event_name == 'push' && contains(github.event.head_commit.message, '[xnu-intel]') && 'macos-15-intel') || 'macos-15' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
