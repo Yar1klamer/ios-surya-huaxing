@@ -19,6 +19,10 @@ On the physical Huaxing POCO, [USB logging](docs/SURYA-USB-LOG.md) with
 firmware initialization and repeated heartbeats. Keep the 0115 GUI as
 a fallback for Fastboot. Its USB console is disabled.
 
+The [Huaxing lab queue](docs/SURYA-LAB.md) uses separate 0122 profiles
+for one timed test and host-requested return to Fastboot. The ordinary
+GUI profiles keep their original reboot behavior.
+
 | Area | Evidence | Open work on Huaxing |
 |---|---|---|
 | CPU | Huaxing 0118 initialized all six requested CPUs with SGI1 verified. [QEMU](docs/SURYA-QEMU.md) reached PID 1 with eight CPUs | Verify cluster frequencies and test eight physical cores separately |

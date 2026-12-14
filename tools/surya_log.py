@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local, receive-only SURYA USB recorder. No network, shell or phone boot actions."""
+"""SURYA console recorder. Optional local Fastboot request for lab images only."""
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -15,6 +15,7 @@ import uuid
 
 LOG_NAME = re.compile(r'surya-\d{8}-\d{6}-[a-f0-9]{12}\.log')
 BEAT = re.compile(rb'SURYA USB: heartbeat=(\d{1,10}) first_present=([01])\r?\n')
+LAB_READY = re.compile(rb'(?m)^SURYA LAB: ready seconds=(0|180)\r?\n')
 INACTIVE = ('expired', 'stopped', 'error')
 
 
@@ -115,13 +116,43 @@ def snapshot(folder, state):
             time.sleep(.05)
 
 
-def receive(folder, seconds, session, ports, connect, monotonic=time.monotonic, sleep=time.sleep):
+def lab_path(folder, state):
+    session = state.get('session')
+    number = state.get('connections')
+    if not isinstance(session, str) or not re.fullmatch('[a-f0-9]{32}', session):
+        raise ValueError('invalid session')
+    if type(number) is not int or number < 1:
+        raise ValueError('invalid connection')
+    return folder / f'return-{session}-{number}'
+
+
+def request_return(folder, expected=None):
+    state = read_status(folder)
+    if (state.get('phase') != 'recording' or state.get('lab_control') is not True
+            or state.get('lab_seconds') not in (0, 180) or state.get('return_sent')
+            or not state.get('heartbeat') or state.get('shutdown')):
+        raise RuntimeError('no active lab console or request already sent')
+    if expected and (state['session'], state['connections']) != expected:
+        raise RuntimeError('connection changed before return request')
+    lab_path(folder, state).touch(exist_ok=False)
+
+
+def lab_signal(link, sleep):
+    # SET_LINE_CODING only. No shell, arbitrary serial data or bulk writes.
+    for speed in (19200, 38400, 57600, 115200):
+        link.baudrate = speed
+        sleep(.12)
+
+
+def receive(folder, seconds, session, ports, connect, monotonic=time.monotonic, sleep=time.sleep,
+            lab_control=False):
     """Keep waiting across disconnects. Send no serial bytes to the device."""
     end = monotonic() + seconds
     deadline = datetime.now().astimezone() + timedelta(seconds=seconds)
     state = dict(session=session, started=now(), expires=deadline.isoformat(timespec='seconds'),
                  phase='waiting', connections=0, bytes=0,
-                 file=None, last_data=None, heartbeat=None, first_present=None)
+                 file=None, last_data=None, heartbeat=None, first_present=None,
+                 lab_control=lab_control, lab_seconds=None, return_sent=False, shutdown=False)
     logs = LogFiles(folder)
     stop = folder / ('stop-' + session)
 
@@ -155,7 +186,9 @@ def receive(folder, seconds, session, ports, connect, monotonic=time.monotonic, 
                     continue
                 tail = b''
                 state.update(phase='connected', connections=state['connections'] + 1,
-                             heartbeat=None, first_present=None, last_data=None, file=None)
+                             heartbeat=None, first_present=None, last_data=None, file=None,
+                             lab_seconds=None, return_sent=False, shutdown=False)
+                signal = lab_path(folder, state) if lab_control else None
                 snapshot(folder, state)
                 tick = last_byte = monotonic()
                 check_port = tick + 5
@@ -179,7 +212,13 @@ def receive(folder, seconds, session, ports, connect, monotonic=time.monotonic, 
                                 block = tail + chunk
                                 for beat in BEAT.finditer(block):
                                     state.update(heartbeat=int(beat[1]), first_present=beat[2] == b'1')
-                                tail = block[-96:]
+                                if lab_control:
+                                    marker = LAB_READY.search(block)
+                                    if marker:
+                                        state['lab_seconds'] = int(marker[1])
+                                    if b'SURYA LAB: shutdown requested, syncing iOS' in block:
+                                        state['shutdown'] = True
+                                tail = block[-128:]
                             elif monotonic() >= check_port:
                                 check_port = monotonic() + 5
                                 try:
@@ -191,11 +230,25 @@ def receive(folder, seconds, session, ports, connect, monotonic=time.monotonic, 
                                     break
                                 if monotonic() - last_byte >= 90:
                                     state['phase'] = 'silent'
+                            if signal and signal.exists():
+                                signal.unlink(missing_ok=True)
+                                if (state['phase'] == 'recording' and state['heartbeat'] and
+                                        state['lab_seconds'] in (0, 180) and not state['shutdown']
+                                        and not state['return_sent'] and active()):
+                                    state['return_sent'] = True
+                                    snapshot(folder, state)
+                                    try:
+                                        lab_signal(link, sleep)
+                                    except OSError:
+                                        state['phase'] = 'control_error'
+                                        break
                             if monotonic() >= tick:
                                 snapshot(folder, state)
                                 tick = monotonic() + 2
                 finally:
                     logs.close()
+                    if signal:
+                        signal.unlink(missing_ok=True)
                 snapshot(folder, state)
                 if active():
                     sleep(1)
@@ -215,6 +268,7 @@ def receive(folder, seconds, session, ports, connect, monotonic=time.monotonic, 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['run', 'start', 'stop', 'status'])
+    parser.add_argument('--lab', action='store_true', help='allow local Fastboot requests on 0122 lab profiles')
     parser.add_argument('--dir', type=Path, default=Path(__file__).resolve().parent / 'surya-logs')
     parser.add_argument('--hours', type=int, default=24, choices=range(1, 169), metavar='1..168')
     parser.add_argument('--session', help=argparse.SUPPRESS)
@@ -248,10 +302,12 @@ def main(argv=None):
     except ImportError:
         parser.error('install pyserial with python -m pip install pyserial')
     if a.action == 'run':
-        receive(folder, a.hours * 3600, session, comports, serial.Serial)
+        receive(folder, a.hours * 3600, session, comports, serial.Serial, lab_control=a.lab)
         return 0
     cmd = [sys.executable, str(Path(__file__).resolve()), 'run', '--dir', str(folder),
            '--hours', str(a.hours), '--session', session]
+    if a.lab:
+        cmd.append('--lab')
     with recorder_lock(folder):
         pass
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

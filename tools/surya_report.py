@@ -22,9 +22,20 @@ def summarize(data):
     frames = re.findall(rb'(?m)^SURYA FB: copies=(\d{1,20}) missed_vsync=(\d{1,20}) empty=(\d{1,20})\r?$', data)
     screen = re.findall(rb'(?m)^SWEET FB: display (on|off)\r?$', data)
     queues = re.findall(rb'(?m)^SURYA RADIO WLAN: indices_valid=([01]) tx_used=(\d{1,7}) rx_used=(\d{1,7})\r?$', data)
+    lab = surya_log.LAB_READY.search(data)
+    freq = re.findall(rb'(?m)^SURYA OSM (A55|A76)\[[0-7]\]: requested row \d{1,10} -> \d{1,10} \((\d{1,8}) kHz\)', data)
+    deltas = re.findall(rb'(?m)^SURYA OSM (A55|A76): counter delta in ~1 ms = (\d{1,10})', data)
+    smem = re.search(rb'(?m)^SURYA RADIO WLAN: SMEM code=(\d{1,2}) GLINK descriptor=(\d{1,7}) tx=(\d{1,7}) rx=(\d{1,7})', data)
+    uart = re.search(rb'(?m)^SURYA RADIO BT: GENI SE3 protocol=(\d{1,3}) fw=\S+ uart=([01])', data)
     return {
         'gui_usb_banner': bool(banners),
         'cpu_sgi1': [int(cpus[1]), int(cpus[2])] if cpus else None,
+        'lab_seconds': int(lab[1]) if lab else None,
+        'shutdown_requested': b'SURYA LAB: shutdown requested, syncing iOS' in data,
+        'return_unavailable': b'SURYA LAB: bootloader return unavailable' in data,
+        'cpu_votes_khz': {cluster.decode(): [int(f) for c, f in freq if c == cluster]
+                          for cluster in (b'A55', b'A76') if any(c == cluster for c, f in freq)},
+        'counter_delta': {c.decode(): int(d) for c, d in deltas},
         'touch_driver_ready': b'SURYA TOUCH: firmware ready, 1080x2400' in data,
         'springboard_seen': bool(re.search(rb'(?m)^(\|SpringBoard\||SWEET SURF: SpringBoard )', data)),
         'heartbeat': int(beats[-1][1]) if beats else None,
@@ -36,6 +47,9 @@ def summarize(data):
         'bluetooth_address_missing': b'|bluetoothd| bluetooth: Not a valid MAC address (all 00s).' in data,
         'wifid_lines': len(re.findall(rb'(?m)^\|wifid\|', data)),
         'glink': dict(zip(('valid', 'tx_used', 'rx_used'), map(int, queues[-1]))) if queues else None,
+        'smem': dict(zip(('code', 'descriptor', 'tx', 'rx'), map(int, smem.groups()))) if smem else None,
+        'bluetooth_uart': uart[2] == b'1' if uart else None,
+        'uart_clocks_unavailable': b'SURYA RADIO BT: SE3 clocks not all voted' in data,
         'rtc_seeded': b'SURYA RTC: initialized XNU calendar from read-only PM6150' in data,
         'epoch_date_seen': bool(re.search(rb'(?m)^\|SpringBoard\| (?:1969-12-31|1970-01-01) ', data)),
         'panic_marker': bool(re.search(rb'(?m)^(?:panic\(cpu |SWEET EARLY PANIC:)', data)),
@@ -77,6 +91,15 @@ def render(r):
                   'Пропущено тактов  ' + str(r['frame_counters']['missed_vsync'])]
     if r['glink']:
         lines.append('Корректные индексы GLINK  ' + flag(bool(r['glink']['valid'])))
+    if r['cpu_votes_khz']:
+        for key, values in r['cpu_votes_khz'].items():
+            lines.append('Запросы частот ' + key + ' в кГц  ' + ', '.join(map(str, values)))
+    if r['lab_seconds'] is not None:
+        lines.append('Возврат в Fastboot  ' + ('по запросу ПК' if not r['lab_seconds'] else 'таймер 180 с'))
+    if r['return_unavailable']:
+        lines.append('Ядро не смогло подготовить возврат в Fastboot')
+    if r['shutdown_requested']:
+        lines.append('Запрошено завершение iOS')
     return '\n'.join(lines + ['', 'Проверяются только строки в этом файле. Возможен повтор буфера.',
                               'Показ кадра не подтверждает работу GPU. Отсутствие строк от службы',
                               'не доказывает её остановку. Текущее состояние записи смотри в Status.cmd.'])

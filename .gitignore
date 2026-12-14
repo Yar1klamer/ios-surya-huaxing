@@ -5,6 +5,7 @@ recovery/
 # third-party/Apple sources fetched for reading
 research/
 surya-logs/
+lab.json
 shim/out/
 xnu/out/
 xnu/out-*/

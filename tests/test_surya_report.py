@@ -58,3 +58,18 @@ class ReportTest(unittest.TestCase):
             (folder / 'status.json').write_text(json.dumps({'phase': 'stopped', 'file': name}))
             (folder / name).write_bytes(BOOT)
             self.assertEqual(read_capture(folder), BOOT)
+
+    def test_lab_observations(self):
+        state = summarize(BOOT + b'SURYA LAB: ready seconds=180\n'
+            b'SURYA OSM A55[0]: requested row 2 -> 2 (460800 kHz)\n'
+            b'SURYA OSM A55: counter delta in ~1 ms = 123456\n'
+            b'SURYA RADIO BT: GENI SE3 protocol=2 fw=0xcc uart=1 status=0\n'
+            b'SURYA RADIO WLAN: SMEM code=0 GLINK descriptor=32 tx=16384 rx=8192 SMP2P=0/0\n'
+            b'SURYA LAB: shutdown requested, syncing iOS\n')
+        self.assertEqual(state['cpu_votes_khz'], {'A55': [460800]})
+        self.assertEqual(state['counter_delta'], {'A55': 123456})
+        self.assertEqual(state['smem']['rx'], 8192)
+        self.assertTrue(state['bluetooth_uart'])
+        self.assertEqual(state['lab_seconds'], 180)
+        self.assertTrue(state['shutdown_requested'])
+        self.assertNotIn('460800 MHz', render(state))
