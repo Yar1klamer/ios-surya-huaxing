@@ -1,0 +1,399 @@
+diff --git a/bsd/dev/surya_osm.c b/bsd/dev/surya_osm.c
+index ab5bc6b..75cf9af 100644
+--- a/bsd/dev/surya_osm.c
++++ b/bsd/dev/surya_osm.c
+@@ -3,6 +3,7 @@
+ #if defined(ARM64_BOARD_CONFIG_SURYA)
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/reboot.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+@@ -19,6 +20,110 @@ void surya_osm_start(void);
+ extern void surya_gpu_pt_diagnostic(void);
+ extern void surya_radio_probe(void);
+ extern void surya_radio_observe(void);
++extern bool surya_pon_prepare(void);
++extern bool surya_pon_bootloader(void);
++extern bool surya_lab_flush(void);
++extern bool surya_usb_attached(void);
++void surya_lab_request(void);
++void surya_lab_finish(void);
++
++static vm_offset_t lab_imem;
++static unsigned lab_armed, lab_requested, lab_shutdown;
++static int lab_seconds;
++
++static bool
++lab_prepare(void)
++{
++	lab_imem = ml_io_map(0x146a8000, 0x4000);
++	return lab_imem && surya_pon_prepare();
++}
++
++static void
++lab_reset(void)
++{
++	if (!lab_imem || !surya_pon_bootloader()) {
++		printf("SURYA LAB: reset refused, no verified PON reason\n");
++		return;
++	}
++	volatile uint32_t *reason = (volatile uint32_t *)(lab_imem + 0x265c);
++	*reason = 0x77665500u;
++	__asm__ volatile("dsb sy" ::: "memory");
++	if (*reason != 0x77665500u) {
++		printf("SURYA LAB: IMEM readback failed\n");
++		return;
++	}
++	register uint64_t x0 __asm__("x0") = 0x84000009u; /* PSCI SYSTEM_RESET */
++	__asm__ volatile("dsb sy; smc #0" : "+r"(x0) : :
++	    "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
++	    "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
++	printf("SURYA LAB: reset returned without restarting\n");
++}
++
++/* Called after the normal BSD sync, process exit and unmount sequence. */
++void
++surya_lab_finish(void)
++{
++	if (!__atomic_exchange_n(&lab_shutdown, 0, __ATOMIC_ACQ_REL)) return;
++	if (!surya_lab_flush()) {
++		printf("SURYA LAB: final UFS sync failed, reset withheld\n");
++		return;
++	}
++	lab_reset();
++}
++
++void
++surya_lab_request(void)
++{
++	if (__atomic_load_n(&lab_armed, __ATOMIC_ACQUIRE)) {
++		__atomic_store_n(&lab_requested, 1, __ATOMIC_RELEASE);
++	}
++}
++
++static void
++lab_worker(void *arg __unused, wait_result_t result __unused)
++{
++	static int channel;
++	uint64_t deadline = 0;
++	if (lab_seconds) clock_interval_to_deadline((uint32_t)lab_seconds, NSEC_PER_SEC, &deadline);
++	__atomic_store_n(&lab_armed, 1, __ATOMIC_RELEASE);
++	printf("SURYA LAB: ready seconds=%d\n", lab_seconds);
++	for (;;) {
++		(void)tsleep(&channel, PZERO, "suryalab", hz);
++		unsigned requested = __atomic_exchange_n(&lab_requested, 0, __ATOMIC_ACQ_REL);
++		if (!surya_usb_attached()) continue;
++		if (!requested && (!deadline || mach_absolute_time() < deadline)) continue;
++		__atomic_store_n(&lab_armed, 0, __ATOMIC_RELEASE);
++		printf("SURYA LAB: shutdown requested, syncing iOS\n");
++		(void)tsleep(&channel, PZERO, "suryalab", hz);
++		if (!surya_usb_attached()) {
++			printf("SURYA LAB: host disconnected, cancelled\n");
++			break;
++		}
++		__atomic_store_n(&lab_shutdown, 1, __ATOMIC_RELEASE);
++		int rc = reboot_kernel(RB_AUTOBOOT, NULL);
++		__atomic_store_n(&lab_shutdown, 0, __ATOMIC_RELEASE);
++		printf("SURYA LAB: shutdown returned %d\n", rc);
++		break;
++	}
++	(void)thread_terminate(current_thread());
++}
++
++static void
++lab_start(void)
++{
++	int cycle = 0;
++	(void)PE_parse_boot_argn("suryacycle", &cycle, sizeof(cycle));
++	if (cycle != 1 && cycle != 2) return;
++	if (!lab_prepare()) {
++		printf("SURYA LAB: bootloader return unavailable\n");
++		return;
++	}
++	lab_seconds = cycle == 2 ? 180 : 0;
++	thread_t worker;
++	if (kernel_thread_start(lab_worker, NULL, &worker) == KERN_SUCCESS)
++		thread_deallocate(worker);
++	else printf("SURYA LAB: could not start worker\n");
++}
+ 
+ static void
+ bench_gpu(void *arg __unused, wait_result_t wr __unused)
+@@ -93,18 +198,25 @@ surya_osm_start(void)
+ 		(void)PE_parse_boot_argn("suryaconsole", &console, sizeof(console));
+ 		(void)PE_parse_boot_argn("sweetusb", &usb, sizeof(usb));
+ 		if (mode == 1 && !bench && rw == 1 && !strcmp(root, "ufsroot0") &&
+-		    observe == 1 && console == 1 && usb == 3) surya_radio_observe();
++		    observe == 1 && console == 1 && usb == 3) {
++			lab_start();
++			surya_radio_observe();
++		}
+ 		return;
+ 	}
+ 	/* As in shim/shim.c, ask ABL for fastboot on the next warm boot. */
+ 	static int channel;
+-	vm_offset_t imem = ml_io_map(0x146a8000, 0x4000);
++	if (!lab_prepare()) {
++		printf("SURYA LAB: bootloader return unavailable, RAM test stopped\n");
++		return;
++	}
++	printf("SURYA LAB: PON and IMEM mapped\n");
+ 	int radio = 0;
+ 	(void)PE_parse_boot_argn("suryaradio", &radio, sizeof(radio));
+ 	if (radio == 1) surya_radio_probe();
+ 	int gpu = 0;
+ 	(void)PE_parse_boot_argn("suryagpummu", &gpu, sizeof(gpu));
+-	if (gpu == 1 && imem) {
++	if (gpu == 1) {
+ 		thread_t worker;
+ 		if (kernel_thread_start(bench_gpu, NULL, &worker) == KERN_SUCCESS) {
+ 			thread_deallocate(worker);
+@@ -114,11 +226,6 @@ surya_osm_start(void)
+ 	}
+ 	printf("SURYA BENCH: RAM test complete, returning to Fastboot in 40 seconds\n");
+ 	(void)tsleep(&channel, PZERO, "suryabench", hz * 40);
+-	if (!imem) return;
+-	*(volatile uint32_t *)(imem + 0x265c) = 0x77665500u;
+-	register uint64_t x0 __asm__("x0") = 0x84000009u; /* PSCI SYSTEM_RESET */
+-	__asm__ volatile("dsb sy; smc #0" : "+r"(x0) : :
+-	    "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
+-	    "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
++	lab_reset();
+ }
+ #endif
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 9349b83..489e023 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -2,8 +2,8 @@
+  * Minimal polled SWEET keys. Call once after the scheduler is running.
+  * See hw-report.md: volume-up is PM6150L SID 4, NOT PM6150 SID 0.
+  * PMIC access is READ ONLY for the keys: the MMIO writes of the key poller
+- * issue EXT_READL on an observer channel. The only PMIC write in this file is
+- * SURYA's backlight switch below (one bit of one register, read back).
++ * issue EXT_READL on an observer channel. SURYA also has a backlight
++ * switch and a checked bootloader reason for the lab profile only.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -242,24 +242,19 @@ static struct {
+ 	bool ready, broken;
+ } keys_wled = { .apid = KEYS_NO_APID };
+ 
+-/* One byte to a register of the WLED control module through our write channel, not yet read back. */
++/* Caller holds keys_spmi_lock and validates the specific channel. */
+ static bool
+-keys_wled_put(uint8_t reg, uint8_t value)
++keys_put_locked(vm_offset_t channel, uint8_t reg, uint8_t value)
+ {
+ 	bool ok = false;
+-
+-	if (!keys_wled.ready || ((keys_rd(keys_core, 0x900u + 4u * keys_wled.apid) >> 8) & 0xfffu) != KEYS_WLED_CTRL) {
+-		return false;
+-	}
+-	lck_mtx_lock(&keys_spmi_lock);
+ 	for (unsigned tries = 0; tries < 3 && !ok; ++tries) {
+ 		uint32_t status = 0;
+ 		__asm__ volatile("dmb oshst" ::: "memory");
+-		*(volatile uint32_t *)(keys_wled.chnl + KEYS_CH_WDATA0) = value;
+-		*(volatile uint32_t *)(keys_wled.chnl + KEYS_CH_COMMAND) = KEYS_CMD_WRITE | ((uint32_t)reg << 4);
++		*(volatile uint32_t *)(channel + KEYS_CH_WDATA0) = value;
++		*(volatile uint32_t *)(channel + KEYS_CH_COMMAND) = KEYS_CMD_WRITE | ((uint32_t)reg << 4);
+ 		__asm__ volatile("dsb osh" ::: "memory");
+ 		for (unsigned i = 0; i < 2000; ++i) {
+-			status = keys_rd(keys_wled.chnl, KEYS_CH_STATUS);
++			status = keys_rd(channel, KEYS_CH_STATUS);
+ 			if (status & 1u) {
+ 				break;
+ 			}
+@@ -270,6 +265,72 @@ keys_wled_put(uint8_t reg, uint8_t value)
+ 		}
+ 		ok = !(status & 0x8u);                  /* a dropped write has not been made: asked again */
+ 	}
++	return ok;
++}
++
++static bool
++keys_wled_put(uint8_t reg, uint8_t value)
++{
++	if (!keys_wled.ready || ((keys_rd(keys_core, 0x900u + 4u * keys_wled.apid) >> 8) & 0xfffu) != KEYS_WLED_CTRL) {
++		return false;
++	}
++	lck_mtx_lock(&keys_spmi_lock);
++	bool ok = keys_put_locked(keys_wled.chnl, reg, value);
++	lck_mtx_unlock(&keys_spmi_lock);
++	return ok;
++}
++
++/* Huaxing FDT: PM6150 SID 0 power-on@800, system-reset and
++ * store-hard-reset-reason. Xiaomi qpnp-power-on.c: GEN2_PRIMARY stores
++ * PON_RESTART_REASON_BOOTLOADER (2) in SOFT_RB_SPARE bits [7:1].
++ * No reset-type, PS_HOLD, key, rail or alarm configuration changes. */
++static uint16_t lab_pon = KEYS_NO_APID;
++static vm_offset_t lab_chnl;
++bool surya_pon_prepare(void);
++bool surya_pon_bootloader(void);
++
++static bool
++lab_pon_matches(void)
++{
++	return lab_pon < 512 && ((keys_rd(keys_core, 0x900u + 4u * lab_pon) >> 8) & 0xfffu) == 8 &&
++	       (keys_rd(keys_cnfg, 0x700u + 4u * lab_pon) & 7u) == 0;
++}
++
++bool
++surya_pon_prepare(void)
++{
++	/* RAM probes have no keys thread. Map only the observer first. */
++	if (!keys_started) {
++		keys_core = ml_io_map(KEYS_CORE_PA, 0x2000);
++		keys_cnfg = ml_io_map(KEYS_CNFG_PA, 0x1000);
++		keys_obs = ml_io_map(KEYS_OBS_PA, 0x10000);
++	}
++	if (!keys_core || !keys_cnfg || !keys_obs || keys_rd(keys_core, 0) != 0x50000000u) return false;
++	uint32_t count = keys_rd(keys_core, 4) & 0x7ffu;
++	if (!count || count > 512) return false;
++	lab_pon = keys_find_apid(8, count);
++	uint8_t type = 0, spare;
++	if (!lab_pon_matches() || !keys_read(lab_pon, 0x805, &type) ||
++	    type != 4 || !keys_read(lab_pon, 0x88f, &spare)) {
++		printf("SURYA LAB: PON unavailable subtype=%u\n", type);
++		return false;
++	}
++	lab_chnl = ml_io_map(KEYS_CHNLS_PA + 0x10000u * lab_pon, 0x1000);
++	return lab_chnl != 0;
++}
++
++bool
++surya_pon_bootloader(void)
++{
++	if (!lab_chnl || !lab_pon_matches()) return false;
++	bool ok = false;
++	uint8_t spare, check;
++	lck_mtx_lock(&keys_spmi_lock);
++	if (keys_read_unlocked(lab_pon, 0x88f, &spare)) {
++		uint8_t wanted = (spare & 1u) | (2u << 1);
++		ok = (spare == wanted || keys_put_locked(lab_chnl, 0x8f, wanted)) &&
++		    keys_read_unlocked(lab_pon, 0x88f, &check) && check == wanted;
++	}
+ 	lck_mtx_unlock(&keys_spmi_lock);
+ 	return ok;
+ }
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 17e590c..7337dd0 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -308,6 +308,19 @@ ufs_sync_cache(void)
+ 	return ufs_scsi(cdb, sizeof(cdb), 0, false);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SURYA)
++bool surya_lab_flush(void);
++bool
++surya_lab_flush(void)
++{
++	lck_mtx_lock(&sweet_ufs_lock);
++	bool ok = su.ready && su.writable && ufs_sync_cache() == 0;
++	if (ok) su.writable = false;
++	lck_mtx_unlock(&sweet_ufs_lock);
++	return ok;
++}
++#endif
++
+ static int
+ ufs_find_partition(const char *want)
+ {
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 08a8ae9..31dd860 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -366,6 +366,48 @@ static const uint8_t ud_acm_cfg[] = {
+ };
+ static uint8_t ud_coding[7] = { 0x00, 0xc2, 1, 0, 0, 0, 8 }; /* 115200 8N1 */
+ static bool ud_set_coding;
++#if defined(ARM64_BOARD_CONFIG_SURYA)
++/* A single lab operation, no serial command interpreter or bulk OUT.
++ * The USB poller is the only writer of this handshake state. */
++extern void surya_lab_request(void);
++bool surya_usb_attached(void);
++static unsigned lab_connected;
++static unsigned lab_step;
++static uint64_t lab_until;
++
++bool
++surya_usb_attached(void)
++{
++	return __atomic_load_n(&lab_connected, __ATOMIC_ACQUIRE) != 0;
++}
++
++static void
++ud_lab_link(void)
++{
++	unsigned connected = ud_serial && ud.configured && ud.dtr;
++	__atomic_store_n(&lab_connected, connected, __ATOMIC_RELEASE);
++	if (!connected) lab_step = 0;
++}
++
++static void
++ud_lab_coding(void)
++{
++	static const uint32_t sequence[] = {19200, 38400, 57600, 115200};
++	uint32_t rate = 0;
++	memcpy(&rate, ud_coding, sizeof(rate));
++	if (!ud.configured || !ud.dtr || ud_coding[4] || ud_coding[5] || ud_coding[6] != 8) {
++		lab_step = 0;
++		return;
++	}
++	if (mach_absolute_time() >= lab_until || rate != sequence[lab_step]) lab_step = 0;
++	if (rate != sequence[lab_step]) return;
++	if (!lab_step) clock_interval_to_deadline(4, NSEC_PER_SEC, &lab_until);
++	if (++lab_step == sizeof(sequence) / sizeof(sequence[0])) {
++		lab_step = 0;
++		surya_lab_request();
++	}
++}
++#endif
+ static const uint8_t ud_cfg_desc[80] = {
+ 	9, 2, 80, 0, 2, 1, 0, 0x80, 250,                /* config: 2 interfaces, 500 mA */
+ 	9, 4, 0, 0, 1, 0x02, 0x06, 0x00, 0,             /* comm interface 0: CDC ECM, 1 endpoint */
+@@ -826,6 +868,9 @@ ud_event(uint32_t ev)
+ 				ud_sync(UD_DATA, sizeof(ud_coding));
+ 				memcpy(ud_coding, (const void *)(ud.dma + UD_DATA), sizeof(ud_coding));
+ 				ud_set_coding = false;
++#if defined(ARM64_BOARD_CONFIG_SURYA)
++				ud_lab_coding();
++#endif
+ 			}
+ 			ud.state = EP0_WAIT_STATUS3;
+ 			break;
+@@ -870,6 +915,9 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ 					printf("SWEET USB: event 0x%08x\n", ev);
+ 				}
+ 				ud_event(ev);
++#if defined(ARM64_BOARD_CONFIG_SURYA)
++				ud_lab_link();
++#endif
+ 			}
+ 			dwc_wr(GEVNTCOUNT, count);
+ 		}
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+index 20d9d47..4e21e35 100644
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -338,6 +338,14 @@ force_reboot:
+ 		hostboot_option = HOST_REBOOT_UPSDELAY;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SURYA)
++	/* Only the opt-in lab worker arms this after its USB handshake.
++	 * Never take this route for panic, halt, quick or no-sync paths. */
++	if (howto == RB_AUTOBOOT && !count_busy_buffers()) {
++		extern void surya_lab_finish(void);
++		surya_lab_finish();
++	}
++#endif
+ 	host_reboot(host_priv_self(), hostboot_option);
+ 	/*
+ 	 * should not be reached

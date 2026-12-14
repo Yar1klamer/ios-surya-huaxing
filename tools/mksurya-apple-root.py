@@ -15,6 +15,8 @@ p.add_argument('--diagnostic', action='store_true', help='tee selected daemon st
 p.add_argument('--gui', action='store_true', help='clean GUI boot: mute console on first frame present and set sweetfb_hz=30')
 p.add_argument('--gui-usb', action='store_true', help='GUI plus an output-only USB console (0118)')
 p.add_argument('--gui-observe', action='store_true', help='GUI USB plus read-only radio and CPU reports (0121)')
+p.add_argument('--gui-lab', action='store_true', help='USB lab with host-requested return to Fastboot')
+p.add_argument('--gui-cycle', action='store_true', help='USB lab with one timed return to Fastboot')
 p.add_argument('--osm', action='store_true', help='GUI with SM7150 cluster frequency votes (patch 0112)')
 p.add_argument('--touch-diagnostic', action='store_true', help='enable touch with visible console diagnostics')
 
@@ -30,6 +32,10 @@ p.add_argument('--gpu-core-stage', type=int, default=0, help='G3: run the 3D cor
 p.add_argument('--zap-dir', type=Path, help='directory with the pinned a615_zap.mdt and a615_zap.b02')
 
 a = p.parse_args()
+if a.gui_lab or a.gui_cycle:
+    if a.gui_observe or (a.gui_lab and a.gui_cycle):
+        p.error('choose exactly one lab profile')
+    a.gui_observe = True
 if a.gui_observe:
     if a.gui_usb:
         p.error('--gui-observe includes the USB console')
@@ -66,6 +72,10 @@ elif a.gui_usb:
     if a.gui_observe and surya.OBSERVE_MARKER not in kernel:
         raise SystemExit('passive radio observation needs patch 0121 in the kernel')
     cmdline = surya.APPLE_OBSERVE_CMDLINE if a.gui_observe else surya.APPLE_USB_CMDLINE
+    if a.gui_lab or a.gui_cycle:
+        if surya.LAB_MARKER not in kernel:
+            raise SystemExit('lab boot needs patch 0122 in the kernel')
+        cmdline = surya.APPLE_LAB_CMDLINE if a.gui_lab else surya.APPLE_CYCLE_CMDLINE
 elif a.osm:
     if b'SURYA OSM: online=' not in kernel:
         raise SystemExit('kernel lacks SURYA OSM support')

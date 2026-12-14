@@ -157,6 +157,27 @@ class SuryaTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 surya.validate_payload(blob.replace(old, new))
 
+    def test_lab_requires_return_capable_kernel(self):
+        for mode, line in enumerate((surya.APPLE_LAB_CMDLINE, surya.APPLE_CYCLE_CMDLINE), 1):
+            blob = payload(apple=True)
+            cmd = line.encode()
+            self.assertLess(len(cmd), mkpayload.BOOT_LINE_LENGTH)
+            self.assertIn(b'suryacycle=%d' % mode, cmd)
+            self.assertNotIn(b'suryabench=', cmd)
+            blob[mkpayload.CMDLINE:mkpayload.SEG_TABLE] = cmd.ljust(mkpayload.BOOT_LINE_LENGTH, b'\0')
+            off = mkpayload.SEG_TABLE + 64
+            for marker in (surya.USB_GUI_MARKER, surya.OBSERVE_MARKER):
+                blob[off:off+len(marker)] = marker
+                off += len(marker)
+            with self.assertRaisesRegex(ValueError, '0122'):
+                surya.validate_payload(blob, target='phone')
+            blob[off:off+len(surya.LAB_MARKER)] = surya.LAB_MARKER
+            self.assertEqual(surya.validate_payload(blob, target='phone')['stage'], 'apple-root')
+            for bad in (cmd[:-1] + b'3', cmd.replace(b'sweetusb=3', b'sweetusb=0'),
+                        cmd.replace(b'suryaosm=1', b'suryaosm=2')):
+                with self.assertRaises(ValueError):
+                    surya.validate_payload(blob.replace(cmd, bad), target='phone')
+
     def test_passive_observation_profile(self):
         blob = payload(apple=True)
         cmd = surya.APPLE_OBSERVE_CMDLINE.encode()
