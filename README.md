@@ -19,13 +19,15 @@ On the physical Huaxing POCO, [USB logging](docs/SURYA-USB-LOG.md) with
 firmware initialization and repeated heartbeats. Keep the 0115 GUI as
 a fallback for Fastboot. Its USB console is disabled.
 
-The [Huaxing lab queue](docs/SURYA-LAB.md) uses separate 0122 profiles
-for one timed test and host-requested return to Fastboot. The ordinary
-GUI profiles keep their original reboot behavior.
+The [Huaxing lab queue](docs/SURYA-LAB.md) now requires kernel 0123.
+During the physical 0122 RAM test the POCO completed its single-core probe,
+then PSCI returned to XNU without rebooting. The new PS_HOLD restart path
+needs hardware verification. The ordinary GUI profiles retain their original
+reboot behavior.
 
 | Area | Evidence | Open work on Huaxing |
 |---|---|---|
-| CPU | Huaxing 0118 initialized all six requested CPUs with SGI1 verified. [QEMU](docs/SURYA-QEMU.md) reached PID 1 with eight CPUs | Verify cluster frequencies and test eight physical cores separately |
+| CPU | Huaxing 0118 initialized six CPUs with SGI1 verified. The 0122 single-core RAM probe read A55 request row 6 (1,497,600 kHz). [QEMU](docs/SURYA-QEMU.md) reached PID 1 with eight CPUs in earlier runs | Verify both clusters under load and test eight physical cores separately |
 | Adreno 618 | [Command and memory model](tests/test_surya_submission.py) checks submission and stop conditions | Check the GPU marker on hardware. Graphics still use the CPU. Metal acceleration remains unavailable |
 | Wi-Fi | [Host tests](docs/SURYA-RADIO.md) for QRTR v1 and WLFW through board data transfer and firmware-ready indication | Modem startup, GLINK, memory setup, network driver and association |
 | Bluetooth | Recovery returned the WCN3990 ROM version. Host tests cover firmware segments and acknowledgments | XNU power, UART, controller initialization, device identity and pairing |

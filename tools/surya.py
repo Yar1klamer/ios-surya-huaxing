@@ -44,6 +44,7 @@ OBSERVE_MARKER = b'SURYA RADIO: passive GUI snapshot, no votes'
 APPLE_LAB_CMDLINE = APPLE_OBSERVE_CMDLINE + ' suryacycle=1'
 APPLE_CYCLE_CMDLINE = APPLE_OBSERVE_CMDLINE + ' suryacycle=2'
 LAB_MARKER = b'SURYA LAB: ready seconds='
+PSHOLD_MARKER = b'SURYA LAB: PS_HOLD mapped'
 # Visible touch bring-up without daemon stderr flooding or console muting.
 APPLE_TOUCH_CMDLINE = (APPLE_GUI_CMDLINE.replace('sweetfb_noconsole=1', 'sweetfb_noconsole=0') +
                        ' suryatouchreport=1')
@@ -262,6 +263,8 @@ def validate_payload(blob, *, target=None):
         raise ValueError('passive radio observation needs patch 0121 in the kernel')
     if 'suryacycle=' in cmd and LAB_MARKER not in blob[mkpayload.SEG_TABLE + count * 32:off]:
         raise ValueError('lab boot needs patch 0122 in the kernel')
+    if 'suryacycle=' in cmd and PSHOLD_MARKER not in blob[mkpayload.SEG_TABLE + count * 32:off]:
+        raise ValueError('lab boot needs patch 0123 for PS_HOLD restart')
     touch_chosen = child(root, 'chosen')
     gpu_bench = not apple_root and with_cpus(cmd, 1) == GPU_BENCH_CMDLINE
     gmu = touch_chosen.prop('surya-gmu-firmware')

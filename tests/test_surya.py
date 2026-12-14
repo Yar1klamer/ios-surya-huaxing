@@ -172,6 +172,10 @@ class SuryaTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '0122'):
                 surya.validate_payload(blob, target='phone')
             blob[off:off+len(surya.LAB_MARKER)] = surya.LAB_MARKER
+            with self.assertRaisesRegex(ValueError, '0123'):
+                surya.validate_payload(blob, target='phone')
+            off += len(surya.LAB_MARKER)
+            blob[off:off+len(surya.PSHOLD_MARKER)] = surya.PSHOLD_MARKER
             self.assertEqual(surya.validate_payload(blob, target='phone')['stage'], 'apple-root')
             for bad in (cmd[:-1] + b'3', cmd.replace(b'sweetusb=3', b'sweetusb=0'),
                         cmd.replace(b'suryaosm=1', b'suryaosm=2')):

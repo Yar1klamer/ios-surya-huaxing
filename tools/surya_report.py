@@ -7,6 +7,19 @@ import re
 import surya_log
 
 
+RESTART_ERRORS = {
+    b'reset returned without restarting': 'PSCI',
+    b'PS_HOLD returned without restarting': 'PS_HOLD',
+    b'PON verification failed, reset withheld': 'PON',
+    b'IMEM readback failed': 'IMEM',
+    b'reset refused, no verified PON reason': 'PON',
+    b'final UFS sync failed, reset withheld': 'UFS',
+    b'host disconnected, cancelled': 'USB',
+    b'bootloader return unavailable': 'prepare',
+    b'shutdown returned ': 'shutdown',
+}
+
+
 def summarize(data):
     """Keep whitelisted measurements only. A capture may begin mid-boot."""
     # CPU initialization precedes the USB banner. A DTR replay may repeat
@@ -23,14 +36,23 @@ def summarize(data):
     screen = re.findall(rb'(?m)^SWEET FB: display (on|off)\r?$', data)
     queues = re.findall(rb'(?m)^SURYA RADIO WLAN: indices_valid=([01]) tx_used=(\d{1,7}) rx_used=(\d{1,7})\r?$', data)
     lab = surya_log.LAB_READY.search(data)
+    fault = next((name for marker, name in RESTART_ERRORS.items()
+                  if b'SURYA LAB: ' + marker in data), None)
+    probe = re.search(rb'(?m)^SURYA OSM: online=([1-8]) mode=[12] bench=1\r?$', data)
     freq = re.findall(rb'(?m)^SURYA OSM (A55|A76)\[[0-7]\]: requested row \d{1,10} -> \d{1,10} \((\d{1,8}) kHz\)', data)
     deltas = re.findall(rb'(?m)^SURYA OSM (A55|A76): counter delta in ~1 ms = (\d{1,10})', data)
     smem = re.search(rb'(?m)^SURYA RADIO WLAN: SMEM code=(\d{1,2}) GLINK descriptor=(\d{1,7}) tx=(\d{1,7}) rx=(\d{1,7})', data)
     uart = re.search(rb'(?m)^SURYA RADIO BT: GENI SE3 protocol=(\d{1,3}) fw=\S+ uart=([01])', data)
+    gpu = re.search(rb'(?m)^SURYA CORE: completion=(\d{1,3}) stop=(-?\d{1,10}) '
+                    rb'faults=((?:0x[a-fA-F0-9]{1,8}|0)(?:/(?:0x[a-fA-F0-9]{1,8}|0)){3})\r?$', data)
     return {
         'gui_usb_banner': bool(banners),
         'cpu_sgi1': [int(cpus[1]), int(cpus[2])] if cpus else None,
         'lab_seconds': int(lab[1]) if lab else None,
+        'ram_cpus': int(probe[1]) if probe else None,
+        'ram_complete': b'SURYA BENCH: RAM test complete' in data,
+        'restart_error': fault,
+        'pshold_mapped': b'SURYA LAB: PS_HOLD mapped' in data,
         'shutdown_requested': b'SURYA LAB: shutdown requested, syncing iOS' in data,
         'return_unavailable': b'SURYA LAB: bootloader return unavailable' in data,
         'cpu_votes_khz': {cluster.decode(): [int(f) for c, f in freq if c == cluster]
@@ -42,6 +64,10 @@ def summarize(data):
         'first_present': beats[-1][2] == b'1' if beats else None,
         'last_display_request': screen[-1].decode('ascii') if screen else None,
         'frame_counters': dict(zip(('copies', 'missed_vsync', 'empty'), map(int, frames[-1]))) if frames else None,
+        'gpu_result': {'completion': int(gpu[1]), 'stop': int(gpu[2]),
+                       'faults': any(int(x, 16) for x in gpu[3].split(b'/'))} if gpu else None,
+        'gpu_scratch': b'SURYA CORE: scratch readback=0x6180cafe expected=0x6180cafe' in data,
+        'gpu_returned': b'SURYA BENCH: GPU diagnostic returned' in data,
         'accelerator_queries': len(re.findall(rb'(?m)^IOK backboardd: matching [^\n]{0,400}>IOAcceleratorES<', data)),
         'bluetooth_no_device': data.count(b'|bluetoothd| No bluetooth on this device.'),
         'bluetooth_address_missing': b'|bluetoothd| bluetooth: Not a valid MAC address (all 00s).' in data,
@@ -49,7 +75,8 @@ def summarize(data):
         'glink': dict(zip(('valid', 'tx_used', 'rx_used'), map(int, queues[-1]))) if queues else None,
         'smem': dict(zip(('code', 'descriptor', 'tx', 'rx'), map(int, smem.groups()))) if smem else None,
         'bluetooth_uart': uart[2] == b'1' if uart else None,
-        'uart_clocks_unavailable': b'SURYA RADIO BT: SE3 clocks not all voted' in data,
+        'uart_clocks_unavailable': (b'SURYA RADIO BT: SE3 clocks not all voted' in data or
+                                    b'SURYA RADIO BT: gated branch=' in data),
         'rtc_seeded': b'SURYA RTC: initialized XNU calendar from read-only PM6150' in data,
         'epoch_date_seen': bool(re.search(rb'(?m)^\|SpringBoard\| (?:1969-12-31|1970-01-01) ', data)),
         'panic_marker': bool(re.search(rb'(?m)^(?:panic\(cpu |SWEET EARLY PANIC:)', data)),
@@ -91,6 +118,19 @@ def render(r):
                   'Пропущено тактов  ' + str(r['frame_counters']['missed_vsync'])]
     if r['glink']:
         lines.append('Корректные индексы GLINK  ' + flag(bool(r['glink']['valid'])))
+    if r['smem']:
+        lines.append('Проверка SMEM для Wi-Fi вернула код ' + str(r['smem']['code']))
+        lines.append('Размеры очередей GLINK в байтах  TX {tx}, RX {rx}'.format(**r['smem']))
+    if r['uart_clocks_unavailable']:
+        lines.append('Нет подтверждения тактирования UART Bluetooth')
+    if r['bluetooth_uart'] is not None:
+        lines.append('GENI SE3 в режиме UART для Bluetooth  ' + flag(r['bluetooth_uart']))
+    if r['gpu_result'] or r['gpu_returned'] or r['gpu_scratch']:
+        lines.append('GPU вернул тестовое значение  ' + flag(r['gpu_scratch']))
+        lines.append('Поток тестирования GPU завершился  ' + flag(r['gpu_returned']))
+        if r['gpu_result']:
+            lines.append('Результат GPU  {completion}, остановка {stop}'.format(**r['gpu_result']))
+            lines.append('Есть ошибки в регистрах GPU  ' + flag(r['gpu_result']['faults']))
     if r['cpu_votes_khz']:
         for key, values in r['cpu_votes_khz'].items():
             lines.append('Запросы частот ' + key + ' в кГц  ' + ', '.join(map(str, values)))
@@ -100,6 +140,11 @@ def render(r):
         lines.append('Ядро не смогло подготовить возврат в Fastboot')
     if r['shutdown_requested']:
         lines.append('Запрошено завершение iOS')
+    if r['ram_cpus'] is not None:
+        lines += ['Ядер в тесте из оперативной памяти  ' + str(r['ram_cpus']),
+                  'Тест дошёл до таймера возврата  ' + flag(r['ram_complete'])]
+    if r['restart_error']:
+        lines.append('Возврат в Fastboot не выполнен, этап ' + r['restart_error'])
     return '\n'.join(lines + ['', 'Проверяются только строки в этом файле. Возможен повтор буфера.',
                               'Показ кадра не подтверждает работу GPU. Отсутствие строк от службы',
                               'не доказывает её остановку. Текущее состояние записи смотри в Status.cmd.'])

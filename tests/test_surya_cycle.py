@@ -12,14 +12,15 @@ import surya_log
 from test_surya_log import Link, port
 
 
-PROBE = (b'SURYA OSM: online=1 mode=1 bench=1\nSURYA LAB: PON and IMEM mapped\n'
+PSHOLD = b'SURYA LAB: PS_HOLD mapped\n'
+PROBE = PSHOLD + (b'SURYA OSM: online=1 mode=1 bench=1\nSURYA LAB: PON and IMEM mapped\n'
          b'SURYA BENCH: RAM test complete, returning to Fastboot in 40 seconds\n')
 GUI = (b'SWEET CPU: requested=6 selected=6\nSWEET CPU: 6/6 CPUs initialized, SGI1 verified\n'
        b'SURYA TOUCH: firmware ready, 1080x2400\nSURYA GUI: USB console enabled, disk logging off\n'
        b'SWEET SURF: SpringBoard sel 40\nSURYA FB: copies=1 missed_vsync=2 empty=0\n'
        b'SURYA USB: heartbeat=3 first_present=1\n')
-LAB = GUI + b'SURYA LAB: ready seconds=0\n'
-TIMED = GUI + b'SURYA LAB: ready seconds=180\nSURYA LAB: shutdown requested, syncing iOS\n'
+LAB = GUI + PSHOLD + b'SURYA LAB: ready seconds=0\n'
+TIMED = GUI + PSHOLD + b'SURYA LAB: ready seconds=180\nSURYA LAB: shutdown requested, syncing iOS\n'
 
 
 class CycleTests(unittest.TestCase):
@@ -47,6 +48,26 @@ class CycleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cycle.plan(bad)
 
+    def test_lab_round_trip_after_ram_and_timed_gui(self):
+        lab = cycle.Lab(self.manifest, self.folder)
+        lab.session = 'd'*32
+        sent = []
+        with patch.object(lab, 'image', side_effect=lambda name: name), \
+                patch.object(lab, 'wait_idle', side_effect=[0, 1, 2, 3]), \
+                patch.object(lab, 'device', return_value='mock'), \
+                patch.object(lab, 'fastboot', side_effect=lambda *a, **k: sent.append(a)), \
+                patch.object(lab, 'capture', side_effect=[(PROBE, True), (TIMED, True),
+                                                         (LAB, False), (LAB, False)]), \
+                patch.object(lab, 'status', side_effect=[
+                    dict(session=lab.session, connections=3, lab_seconds=0),
+                    dict(session=lab.session, connections=3, phase='waiting', return_sent=True, shutdown=True)]), \
+                patch.object(surya_log, 'request_return') as request, patch('time.sleep'):
+            self.assertTrue(lab.run(['probe1', 'cycle', 'lab']))
+            self.assertTrue(lab.verify_usb())
+        self.assertEqual(sent, [('-s', 'mock', 'boot', n) for n in ('probe1', 'cycle', 'lab', 'lab')])
+        request.assert_called_once_with(self.folder, (lab.session, 3))
+        self.assertEqual(json.loads((self.folder / 'active-lab.json').read_text())['connections'], 4)
+
     def test_stages(self):
         for name, data in [('stable', GUI), ('lab', LAB), ('cycle', TIMED), ('probe1', PROBE)]:
             self.assertIsNone(cycle.evaluate(name, data))
@@ -56,6 +77,44 @@ class CycleTests(unittest.TestCase):
         self.assertTrue(cycle.evaluate('lab', LAB.replace(b'copies=1', b'copies=0')))
         self.assertTrue(cycle.evaluate('probe1', PROBE.replace(b'PON', b'???')))
         self.assertTrue(cycle.evaluate('probe6', PROBE))
+        self.assertTrue(cycle.evaluate('probe1', PROBE.replace(PSHOLD, b'')))
+        self.assertTrue(cycle.evaluate('lab', LAB.replace(PSHOLD, b'')))
+
+    def test_waits_for_matching_device_twice_with_idle_recorder(self):
+        lab = cycle.Lab(self.manifest, self.folder)
+        states = [dict(phase=p) for p in ['recording', 'waiting', 'waiting', 'disconnected', 'waiting']]
+        with patch.object(lab, 'status', side_effect=states), patch('time.sleep'), \
+                patch.object(lab, 'device', side_effect=['mock', None, 'mock', 'mock']) as seen:
+            lab.wait_fastboot(2)
+            self.assertEqual(seen.call_count, 4)
+        with patch.object(lab, 'device') as check, patch.object(lab, 'status', side_effect=RuntimeError('stopped')):
+            with self.assertRaisesRegex(RuntimeError, 'stopped'):
+                lab.wait_fastboot(1)
+            check.assert_not_called()
+        with patch('time.monotonic', side_effect=[1, 62]), self.assertRaisesRegex(RuntimeError, 'expired'):
+            lab.wait_fastboot(1)
+        for minutes in (0, -1, 1441):
+            with self.assertRaises(ValueError):
+                lab.wait_fastboot(minutes)
+
+    def test_restart_failure_ends_queue_while_console_remains_up(self):
+        lab = cycle.Lab(self.manifest, self.folder)
+        name = 'surya-20261214-040000-0123456789ab.log'
+        st = dict(phase='recording', connections=1, file=name)
+        for msg, stage in ((b'reset returned without restarting', 'PSCI'),
+                           (b'PS_HOLD returned without restarting', 'PS_HOLD'),
+                           (b'final UFS sync failed, reset withheld', 'UFS')):
+            raw = PROBE + b'SURYA LAB: ' + msg + b'\n'
+            self.assertIn(stage, cycle.evaluate('probe1', raw))
+            (self.folder / name).write_bytes(raw)
+            with patch.object(lab, 'status', return_value=st), patch('time.sleep'), \
+                    patch.object(lab, 'device') as check, self.assertRaisesRegex(RuntimeError, stage):
+                lab.capture('probe1', 0)
+            check.assert_not_called()
+            status = (self.folder / 'lab-result.txt').read_text(encoding='utf-8-sig')
+            self.assertIn('Перезагрузка не удалась', status)
+            self.assertIn(stage, status)
+            self.assertNotIn('SURYA LAB:', status)
 
     def test_preflight_and_fallback(self):
         attempts = []
@@ -91,6 +150,10 @@ class CycleTests(unittest.TestCase):
         signal = []
         session = '8' * 32
         class Console(Link):
+            def reset_input_buffer(inner):
+                self.assertFalse(inner.dtr)
+                signal.append('replay')
+
             @property
             def baudrate(self):
                 return 115200
@@ -105,13 +168,13 @@ class CycleTests(unittest.TestCase):
 
         def request(dt):
             advance(dt)
-            if clock[0] == 1:
+            if clock[0] == 1.3:
                 surya_log.request_return(self.folder, (session, 1))
 
         link = Console([LAB, b'', b''], request)
         surya_log.receive(self.folder, 2, session, lambda: [port()], lambda *a, **k: link,
                           lambda: clock[0], advance, lab_control=True)
-        self.assertEqual(signal, [19200, 38400, 57600, 115200])
+        self.assertEqual(signal, ['replay', 19200, 38400, 57600, 115200])
         self.assertTrue(surya_log.read_status(self.folder)['return_sent'])
 
     def test_return_needs_same_connection(self):
@@ -151,3 +214,23 @@ class CycleTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 lab.return_from_lab()
             signal.assert_not_called()
+
+    def test_return_requires_same_recorder_and_observed_shutdown(self):
+        lab = cycle.Lab(self.manifest, self.folder)
+        binding = dict(device='mock', session='a'*32, connections=2)
+        (self.folder / 'active-lab.json').write_text(json.dumps(binding))
+        state = dict(session='a'*32, connections=2, lab_seconds=0, phase='recording')
+        done = dict(state, phase='waiting', return_sent=True, shutdown=True)
+        for variant in (dict(shutdown=False), dict(return_sent=False), dict(connections=3),
+                        dict(session='b'*32), dict(phase='control_error'), {}):
+            with patch.object(lab, 'status', side_effect=[state, dict(done, **variant)]), \
+                    patch.object(surya_log, 'request_return') as signal, patch('time.sleep'), \
+                    patch.object(lab, 'device', return_value='mock'), patch.object(lab, 'run') as boot:
+                if variant:
+                    with self.assertRaises(RuntimeError):
+                        lab.verify_usb()
+                    boot.assert_not_called()
+                else:
+                    self.assertTrue(lab.verify_usb())
+                    boot.assert_called_once_with(('lab',))
+                signal.assert_called_once_with(self.folder, (state['session'], 2))

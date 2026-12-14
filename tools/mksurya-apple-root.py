@@ -75,6 +75,8 @@ elif a.gui_usb:
     if a.gui_lab or a.gui_cycle:
         if surya.LAB_MARKER not in kernel:
             raise SystemExit('lab boot needs patch 0122 in the kernel')
+        if surya.PSHOLD_MARKER not in kernel:
+            raise SystemExit('lab boot needs patch 0123 for PS_HOLD restart')
         cmdline = surya.APPLE_LAB_CMDLINE if a.gui_lab else surya.APPLE_CYCLE_CMDLINE
 elif a.osm:
     if b'SURYA OSM: online=' not in kernel:

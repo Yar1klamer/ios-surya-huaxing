@@ -73,3 +73,20 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(state['lab_seconds'], 180)
         self.assertTrue(state['shutdown_requested'])
         self.assertNotIn('460800 MHz', render(state))
+        self.assertIn('TX 16384, RX 8192', render(state))
+        self.assertIn('GENI SE3', render(state))
+
+    def test_accelerator_completion_separate_from_display(self):
+        state = summarize(BOOT + b'SURYA FB: copies=1 missed_vsync=0 empty=0\n')
+        self.assertIsNone(state['gpu_result'])
+        self.assertFalse(state['gpu_scratch'])
+        data = (b'SURYA CORE: scratch readback=0x6180cafe expected=0x6180cafe\n'
+                b'SURYA CORE: completion=3 stop=0 faults=0/0x0/0/0\r\n'
+                b'SURYA BENCH: GPU diagnostic returned\n')
+        state = summarize(data)
+        self.assertTrue(state['gpu_returned'] and state['gpu_scratch'])
+        self.assertEqual(state['gpu_result'], dict(completion=3, stop=0, faults=False))
+        self.assertIn('GPU вернул тестовое значение  да', render(state))
+        state = summarize(data.replace(b'0x0/', b'0x12/'))
+        self.assertTrue(state['gpu_result']['faults'])
+        self.assertNotIn('0x12', render(state))

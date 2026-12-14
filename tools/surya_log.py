@@ -144,6 +144,17 @@ def lab_signal(link, sleep):
         sleep(.12)
 
 
+def start_capture(link, lab_control, sleep):
+    # Windows usbser can assert DTR and then purge the first read during
+    # open. The SURYA CDC driver rewinds its RAM log on a rising edge.
+    # Pulse exactly once before collecting data, never during a test.
+    if lab_control:
+        link.dtr = False
+        sleep(.3)
+        link.reset_input_buffer()
+    link.dtr = True
+
+
 def receive(folder, seconds, session, ports, connect, monotonic=time.monotonic, sleep=time.sleep,
             lab_control=False):
     """Keep waiting across disconnects. Send no serial bytes to the device."""
@@ -195,7 +206,7 @@ def receive(folder, seconds, session, ports, connect, monotonic=time.monotonic, 
                 try:
                     with link:
                         try:
-                            link.dtr = True
+                            start_capture(link, lab_control, sleep)
                         except OSError:
                             state['phase'] = 'control_error'
                         while active() and state['phase'] != 'control_error':
@@ -268,7 +279,7 @@ def receive(folder, seconds, session, ports, connect, monotonic=time.monotonic, 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['run', 'start', 'stop', 'status'])
-    parser.add_argument('--lab', action='store_true', help='allow local Fastboot requests on 0122 lab profiles')
+    parser.add_argument('--lab', action='store_true', help='replay the console and allow local lab Fastboot requests')
     parser.add_argument('--dir', type=Path, default=Path(__file__).resolve().parent / 'surya-logs')
     parser.add_argument('--hours', type=int, default=24, choices=range(1, 169), metavar='1..168')
     parser.add_argument('--session', help=argparse.SUPPRESS)

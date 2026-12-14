@@ -16,7 +16,7 @@ import time
 
 import surya
 import surya_log as recorder
-from surya_report import summarize
+from surya_report import summarize, render
 
 bench_report = runpy.run_path(str(Path(__file__).with_name('surya-console.py')))['report']
 PROFILES = {
@@ -29,6 +29,42 @@ PROFILES = {
     'stable': (surya.APPLE_USB_CMDLINE, 6, None),
 }
 STABLE = '1ff5fd739e477d99910a4bc272f8d5f50f8577c46a79402661b767e04474bb4e'
+
+PHASES = {
+    'waiting_for_fastboot': 'Ожидание POCO в Fastboot. Оставь USB подключённым.',
+    'fastboot_verified': 'Проверены модель и идентификатор POCO.',
+    'wait_expired': 'Срок ожидания истёк. Образы не отправлялись.',
+    'sending': 'ПК отправляет временный образ.',
+    'accepted': 'Fastboot принял образ. Запуск ещё не подтверждён.',
+    'connected': 'Открыт новый порт USB.',
+    'progress': 'Идёт запись журнала.',
+    'passed': 'Этап прошёл проверку.',
+    'failed': 'Этап не прошёл проверку.',
+    'fallback': 'Выполняется один переход на проверенную 0118.',
+    'restart_failed': 'Перезагрузка не удалась. Требуется ручной вход в Fastboot.',
+    'timeout': 'Нет подтверждения загрузки или возврата. Очередь остановлена.',
+    'fastboot_returned': 'POCO снова обнаружен в Fastboot.',
+    'checking_usb_return': 'Проверяется однократный возврат по USB.',
+    'return_requested': 'ПК запросил завершение iOS.',
+    'unconfirmed_return': 'Появился Fastboot без подтверждения завершения iOS.',
+    'return_timeout': 'POCO не вернулся в Fastboot за отведённое время.',
+    'usb_round_trip_verified': 'Проверены запрос по USB, возврат в Fastboot и повторная загрузка iOS.',
+    'aborted': 'Очередь остановлена. Подробности в журнале контроллера.',
+}
+
+
+def describe(event):
+    rows = [f"POCO X3 NFC   /   {event['time']}   /   {event['profile']}",
+            PHASES[event['phase']]]
+    if 'minutes' in event:
+        rows.append(f"Предел ожидания в минутах  {event['minutes']}")
+    if event.get('heartbeat'):
+        rows.append(f"Номер сигнала ядра  {event['heartbeat']}")
+    if event.get('reason'):
+        rows.append('Причина  ' + event['reason'])
+    if event.get('summary'):
+        rows.extend(['', render(event['summary'])])
+    return '\n'.join(rows) + '\n'
 
 
 def plan(names):
@@ -59,17 +95,23 @@ def inspect_image(name, image, digest):
         raise ValueError('profile mismatch for ' + name)
     if kind and b'SURYA LAB: PON and IMEM mapped' not in data:
         raise ValueError('old RAM kernel without verified PON return')
+    if name != 'stable' and surya.PSHOLD_MARKER not in data:
+        raise ValueError('profile needs 0123 PS_HOLD restart')
 
 
 def evaluate(name, raw):
     _, cpus, kind = PROFILES[name]
+    r = summarize(raw)
+    if r['restart_error']:
+        return 'restart failed at ' + r['restart_error']
+    if name != 'stable' and not r['pshold_mapped']:
+        return 'missing PS_HOLD marker'
     if kind:
         with redirect_stdout(io.StringIO()):
             failure = bench_report(raw, kind, cpus)
         if not failure and b'SURYA LAB: PON and IMEM mapped' not in raw:
             failure = 'missing lab marker'
         return failure
-    r = summarize(raw)
     if r['panic_marker']:
         return 'panic marker'
     if not (r['gui_usb_banner'] and r['cpu_sgi1'] == [cpus, cpus] and r['touch_driver_ready']
@@ -104,9 +146,18 @@ class Lab:
         self.session = None
 
     def event(self, name, phase, **fields):
-        line = json.dumps(dict(time=recorder.now(), profile=name, phase=phase, **fields))
+        record = dict(time=recorder.now(), profile=name, phase=phase, **fields)
+        line = json.dumps(record)
         with self.events.open('a', encoding='utf-8') as stream:
             stream.write(line + '\n')
+        # A text viewer may hold the file open on Windows. The JSONL
+        # history is authoritative and survives this optional display.
+        try:
+            path = self.folder / 'lab-result.tmp'
+            path.write_text(describe(record), encoding='utf-8-sig')
+            path.replace(self.folder / 'lab-result.txt')
+        except OSError:
+            pass
         print(line, flush=True)
 
     def image(self, name):
@@ -167,6 +218,30 @@ class Lab:
             time.sleep(1)
         raise RuntimeError('console still active')
 
+    def wait_fastboot(self, minutes):
+        """One bounded wait for this POCO only. Stopping the receiver cancels."""
+        if not 1 <= minutes <= 1440:
+            raise ValueError('wait must be 1..1440 minutes')
+        deadline = time.monotonic() + 60 * minutes
+        self.event('queue', 'waiting_for_fastboot', minutes=minutes)
+        seen = False
+        while time.monotonic() < deadline:
+            try:
+                st = self.status()
+            except RuntimeError:
+                self.event('queue', 'aborted')
+                raise
+            if st['phase'] in ('waiting', 'disconnected') and self.device():
+                if seen and time.monotonic() < deadline:
+                    self.event('queue', 'fastboot_verified')
+                    return
+                seen = True
+            else:
+                seen = False
+            time.sleep(2 if seen else 4)
+        self.event('queue', 'wait_expired')
+        raise RuntimeError('Fastboot wait expired, nothing sent')
+
     def capture(self, name, before):
         final = name in ('stable', 'lab')
         deadline = time.monotonic() + (380 if name == 'cycle' else 240 if final else 180)
@@ -195,6 +270,12 @@ class Lab:
                     if path.stat().st_size != last_size:
                         raw = path.read_bytes()
                         last_size = len(raw)
+                        if name != 'stable' and b'SURYA LAB: ' in raw:
+                            report = summarize(raw)
+                            if report['restart_error']:
+                                self.event(name, 'restart_failed', summary=report, connection=before + 1)
+                                raise RuntimeError('restart failed at ' + report['restart_error'] +
+                                                   ', no further boot')
                         beat = st.get('heartbeat')
                         if beat and beat != previous:
                             previous = beat
@@ -242,6 +323,15 @@ class Lab:
                 (self.folder / 'active-lab.json').write_text(json.dumps(binding), encoding='utf-8')
         return True
 
+    def verify_usb(self):
+        """One additional round trip. Never retry a failed or ambiguous return."""
+        self.event('lab', 'checking_usb_return')
+        self.return_from_lab()
+        ok = self.run(('lab',))
+        if ok:
+            self.event('lab', 'usb_round_trip_verified')
+        return ok
+
     def return_from_lab(self):
         st = self.status()
         expected = dict(session=st['session'], connections=st['connections'], device=self.spec['device_hash'])
@@ -252,9 +342,18 @@ class Lab:
         self.event('lab', 'return_requested')
         for _ in range(90):
             time.sleep(2)
-            if self.device():
+            state = self.status()
+            if state['connections'] != st['connections'] or state['session'] != st['session']:
+                raise RuntimeError('console changed during return')
+            if state.get('phase') == 'control_error':
+                raise RuntimeError('USB control request failed')
+            if state.get('phase') in ('waiting', 'disconnected') and self.device():
+                if not state.get('return_sent') or not state.get('shutdown'):
+                    self.event('lab', 'unconfirmed_return')
+                    raise RuntimeError('Fastboot without confirmed USB shutdown')
                 self.event('lab', 'fastboot_returned')
                 return
+        self.event('lab', 'return_timeout')
         raise RuntimeError('no verified Fastboot return')
 
 
@@ -265,7 +364,16 @@ def main():
     parser.add_argument('--manifest', type=Path, default=Path(__file__).resolve().with_name('lab.json'))
     parser.add_argument('--dir', type=Path)
     parser.add_argument('--from-lab', action='store_true')
+    parser.add_argument('--verify-usb', action='store_true',
+                        help='after lab boots, verify exactly one USB return and reload lab')
+    parser.add_argument('--wait-fastboot', type=int, metavar='MINUTES',
+                        help='wait once for a verified Fastboot device before starting')
     args = parser.parse_args()
+    if args.verify_usb and (args.action != 'run' or args.steps[-1:] != ['lab'] or args.from_lab):
+        parser.error('--verify-usb needs a run from Fastboot ending in lab')
+    if args.wait_fastboot is not None and (args.action != 'run' or args.from_lab or
+                                           not 1 <= args.wait_fastboot <= 1440):
+        parser.error('--wait-fastboot needs run without --from-lab and 1..1440 minutes')
     lab = Lab(args.manifest, args.dir or args.manifest.parent / 'surya-logs')
     if args.action == 'check':
         for name in args.steps or lab.spec['images']:
@@ -279,10 +387,15 @@ def main():
             if not args.from_lab:
                 for name in set(names) | {'stable'}:
                     lab.image(name)
-                if not lab.device():
+                if args.wait_fastboot is None and not lab.device():
                     raise RuntimeError('expected Fastboot')
                 lab.ensure_receiver()
-            return 0 if lab.run(names, args.from_lab) else 1
+                if args.wait_fastboot is not None:
+                    lab.wait_fastboot(args.wait_fastboot)
+            ok = lab.run(names, args.from_lab)
+            if ok and args.verify_usb:
+                ok = lab.verify_usb()
+            return 0 if ok else 1
     return 0
 
 
