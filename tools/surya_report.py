@@ -20,6 +20,32 @@ RESTART_ERRORS = {
 }
 
 
+def cpu_progress(data):
+    """Track attempted startup, PSCI acceptance and actual SGI response separately."""
+    result = {}
+    for m in re.finditer(rb'(?m)^SWEET CPU: cpu=([0-7]) (CPU_ON target=\S+ |'
+                         rb'PSCI CPU_ON rc=(-?\d{1,10})\r?$|NOT registered \(|'
+                         rb'mpidr=0x[0-9A-Fa-f]+ (?:came alive; SGI1 OK|NOT alive after 5s)\r?$)', data):
+        cpu = m[1].decode()
+        if m[2].startswith(b'CPU_ON'):
+            result[cpu] = {'stage': 'requested'}
+            continue
+        item = result.setdefault(cpu, {})
+        if m[3] is not None:
+            item['rc'] = int(m[3])
+            if item['rc']:
+                item['stage'] = 'rejected'
+            elif item.get('stage') != 'sgi1':
+                item['stage'] = 'accepted'
+        elif b'NOT registered' in m[2]:
+            item['stage'] = 'unregistered'
+        elif b'NOT alive' in m[2]:
+            item['stage'] = 'timeout'
+        elif not item.get('rc'):
+            item['stage'] = 'sgi1'
+    return result
+
+
 def summarize(data):
     """Keep whitelisted measurements only. A capture may begin mid-boot."""
     # CPU initialization precedes the USB banner. A DTR replay may repeat
@@ -50,6 +76,7 @@ def summarize(data):
     return {
         'gui_usb_banner': bool(banners),
         'cpu_sgi1': [int(cpus[1]), int(cpus[2])] if cpus else None,
+        'cpu_progress': cpu_progress(data),
         'lab_seconds': int(lab[1]) if lab else None,
         'ram_cpus': int(probe[1]) if probe else None,
         'ram_complete': b'SURYA BENCH: RAM test complete' in data,
@@ -117,6 +144,12 @@ def render(r):
         'Дата 1969 или 1970 года в SpringBoard  ' + flag(r['epoch_date_seen']),
         'Обнаружена строка паники ядра  ' + flag(r['panic_marker']),
     ]
+    stages = {'requested': 'запрос запуска', 'accepted': 'PSCI принял запрос',
+              'rejected': 'отказ PSCI', 'sgi1': 'получен SGI1',
+              'unregistered': 'нет регистрации в IOKit', 'timeout': 'истекло время запуска'}
+    for cpu, item in sorted(r.get('cpu_progress', {}).items()):
+        rc = f", PSCI rc={item['rc']}" if 'rc' in item else ''
+        lines.append('CPU ' + cpu + '  ' + stages[item['stage']] + rc)
     if r['frame_counters']:
         lines += ['Показано кадров  ' + str(r['frame_counters']['copies']),
                   'Пропущено тактов  ' + str(r['frame_counters']['missed_vsync'])]

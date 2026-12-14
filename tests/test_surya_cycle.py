@@ -79,9 +79,44 @@ class CycleTests(unittest.TestCase):
         self.assertTrue(cycle.evaluate('probe6', PROBE))
         self.assertTrue(cycle.evaluate('probe1', PROBE.replace(PSHOLD, b'')))
         self.assertTrue(cycle.evaluate('lab', LAB.replace(PSHOLD, b'')))
+        self.assertTrue(cycle.evaluate('lab', LAB + b'SWEET CPU: cpu=1 PSCI CPU_ON rc=-3\n'))
+
+    def test_followup_requires_unused_round_trip_and_live_frame(self):
+        lab = cycle.Lab(self.manifest, self.folder)
+        active = dict(phase='recording', connections=7, lab_seconds=0,
+                      heartbeat=4, first_present=True)
+        last = dict(profile='lab', phase='passed', connection=7,
+                    summary=dict(heartbeat=3, first_present=True))
+        done = dict(profile='lab', phase='usb_round_trip_verified')
+        def history(*events):
+            lab.events.write_text(''.join(json.dumps(e) + '\n' for e in events))
+
+        with patch.object(lab, 'image'), patch.object(lab, 'run', return_value=True) as run, \
+                patch.object(lab, 'status', return_value=active) as status, patch('time.sleep'):
+            history(last, done)
+            with self.assertRaisesRegex(RuntimeError, 'batch'):
+                lab.verified_tests()
+            lab.gpu_batch = True
+            for entries in [[], [last], [last, done, done], [dict(last, profile='stable'), done]]:
+                history(*entries)
+                with self.assertRaisesRegex(RuntimeError, 'unused'):
+                    lab.verified_tests()
+            history(last, done)
+            for change in (dict(phase='waiting'), dict(connections=8), dict(shutdown=True),
+                           dict(heartbeat=3), dict(first_present=False), dict(lab_seconds=180)):
+                status.return_value = dict(active, **change)
+                with self.assertRaises(RuntimeError):
+                    lab.verified_tests()
+            run.assert_not_called()
+            status.return_value = active
+            self.assertTrue(lab.verified_tests())
+            with self.assertRaisesRegex(RuntimeError, 'unused'):
+                lab.verified_tests()
+            run.assert_called_once_with(('gpu', 'radio', 'lab'), from_lab=True)
 
     def test_batch_capable_image_cannot_pass_on_old_marker(self):
         old = PROBE.replace(b'online=1', b'online=6') + (
+            b'SWEET CPU: 6/6 CPUs initialized, SGI1 verified\n'
             b'SURYA CORE: scratch readback=0x6180cafe expected=0x6180cafe\n'
             b'SURYA CORE: completion=3 stop=0 faults=0/0/0/0\n'
             b'SURYA BENCH: GPU diagnostic returned\n')
@@ -89,6 +124,16 @@ class CycleTests(unittest.TestCase):
         self.assertTrue(cycle.evaluate('gpu', old, require_batch=True))
         self.assertTrue(cycle.evaluate('gpu', old + b'SURYA CORE: batch matches=8/8\n',
                                        require_batch=True))
+
+    def test_lab_radio_requires_indices_and_smp(self):
+        raw = PROBE.replace(b'online=1', b'online=6') + (
+            b'SWEET CPU: 6/6 CPUs initialized, SGI1 verified\n'
+            b'SURYA RADIO BT: GENI SE3 protocol=2 fw=0xcc uart=1 status=0\n'
+            b'SURYA RADIO WLAN: SMEM code=0 GLINK descriptor=32 tx=4096 rx=4096 SMP2P=0/0\n')
+        self.assertTrue(cycle.evaluate('radio', raw))
+        raw += b'SURYA RADIO WLAN: indices_valid=1 tx_used=0 rx_used=8\n'
+        self.assertIsNone(cycle.evaluate('radio', raw))
+        self.assertTrue(cycle.evaluate('radio', raw.replace(b'6/6', b'5/6')))
 
     def test_waits_for_matching_device_twice_with_idle_recorder(self):
         lab = cycle.Lab(self.manifest, self.folder)

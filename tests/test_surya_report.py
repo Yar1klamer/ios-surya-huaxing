@@ -15,6 +15,20 @@ BOOT = (b'SWEET CPU: requested=6 selected=6 (limit=8)\r\n'
 
 
 class ReportTest(unittest.TestCase):
+    def test_cpu_on_does_not_count_as_sgi(self):
+        data = (b'SWEET CPU: cpu=1 CPU_ON target=0x1234 entry_pa=0x1234 context=1\n'
+                b'SWEET CPU: cpu=1 PSCI CPU_ON rc=0\r\n'
+                b'SWEET CPU: cpu=2 PSCI CPU_ON rc=-3\n'
+                b'SWEET CPU: cpu=3 mpidr=0x1234 NOT alive after 5s\n'
+                b'SWEET CPU: cpu=4 NOT registered (IOKit matching timeout)\n')
+        self.assertEqual(summarize(data)['cpu_progress']['1'], {'stage': 'accepted', 'rc': 0})
+        state = summarize(data + b'SWEET CPU: cpu=1 mpidr=0x1234 came alive; SGI1 OK\r\n')
+        self.assertEqual([x['stage'] for x in state['cpu_progress'].values()],
+                         ['sgi1', 'rejected', 'timeout', 'unregistered'])
+        self.assertNotIn('1234', json.dumps(state) + render(state))
+        self.assertIn('отказ PSCI, PSCI rc=-3', render(state))
+        self.assertFalse(summarize(data + BOOT)['cpu_progress'])
+
     def test_numeric_only(self):
         private = b'personal-value'
         log = (BOOT + b'|SpringBoard| 1969-12-31 16:01:00 ' + private + b'\n'

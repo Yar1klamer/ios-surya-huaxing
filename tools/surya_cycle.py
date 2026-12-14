@@ -49,6 +49,7 @@ PHASES = {
     'unconfirmed_return': 'Появился Fastboot без подтверждения завершения iOS.',
     'return_timeout': 'POCO не вернулся в Fastboot за отведённое время.',
     'usb_round_trip_verified': 'Проверены запрос по USB, возврат в Fastboot и повторная загрузка iOS.',
+    'diagnostics': 'Начинается одна серия проверок Adreno, Bluetooth и Wi-Fi с возвратом в iOS.',
     'aborted': 'Очередь остановлена. Подробности в журнале контроллера.',
 }
 
@@ -104,9 +105,15 @@ def evaluate(name, raw, *, require_batch=False):
     r = summarize(raw)
     if r['restart_error']:
         return 'restart failed at ' + r['restart_error']
+    if any(v['stage'] in ('rejected', 'timeout', 'unregistered') for v in r['cpu_progress'].values()):
+        return 'secondary CPU startup failed'
     if name != 'stable' and not r['pshold_mapped']:
         return 'missing PS_HOLD marker'
     if kind:
+        if kind in ('gpu', 'radio') and r['cpu_sgi1'] != [cpus, cpus]:
+            return 'missing RAM bench SMP acknowledgment'
+        if kind == 'radio' and not r['glink']:
+            return 'missing GLINK index snapshot'
         if kind == 'gpu' and require_batch and r['gpu_batch_matches'] != 8:
             return 'missing complete 0124 GPU batch'
         with redirect_stdout(io.StringIO()):
@@ -338,6 +345,40 @@ class Lab:
             self.event('lab', 'usb_round_trip_verified')
         return ok
 
+    def verified_tests(self):
+        """One continuation of a completed verify_usb(), under the same queue lock."""
+        for name in ('gpu', 'radio', 'lab', 'stable'):
+            self.image(name)
+        if not self.gpu_batch:
+            raise RuntimeError('diagnostics require a batch-capable GPU image')
+        # A previous success from a different session or a partially written
+        # result cannot arm this run. return_from_lab also verifies the binding
+        # to the manifest and live recorder immediately before sending.
+        with self.events.open('rb') as stream:
+            size = stream.seek(0, 2)
+            stream.seek(max(0, size - 32768))
+            tail = [json.loads(line) for line in stream.readlines()[-2:]]
+        if (len(tail) != 2 or [e['profile'] for e in tail] != ['lab', 'lab'] or
+                [e['phase'] for e in tail] != ['passed', 'usb_round_trip_verified']):
+            raise RuntimeError('no unused verified USB round trip')
+        connection = tail[0]['connection']
+        previous = tail[0]['summary']['heartbeat']
+        if not previous or not tail[0]['summary']['first_present']:
+            raise RuntimeError('incomplete previous GUI evidence')
+        # Allow another heartbeat on the same connection before interrupting
+        # a freshly started GUI. Abort on a disconnect or a stale capture.
+        for _ in range(45):
+            st = self.status()
+            if (st['phase'] != 'recording' or st['connections'] != connection
+                    or st['lab_seconds'] != 0 or not st.get('first_present')
+                    or st.get('shutdown') or st.get('return_sent')):
+                raise RuntimeError('verified lab console is no longer active')
+            if (st.get('heartbeat') or 0) > previous:
+                self.event('lab', 'diagnostics')
+                return self.run(('gpu', 'radio', 'lab'), from_lab=True)
+            time.sleep(2)
+        raise RuntimeError('no new GUI heartbeat')
+
     def return_from_lab(self):
         st = self.status()
         expected = dict(session=st['session'], connections=st['connections'], device=self.spec['device_hash'])
@@ -365,7 +406,7 @@ class Lab:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('check', 'run', 'return'))
+    parser.add_argument('action', choices=('check', 'run', 'return', 'verified-tests'))
     parser.add_argument('steps', nargs='*')
     parser.add_argument('--manifest', type=Path, default=Path(__file__).resolve().with_name('lab.json'))
     parser.add_argument('--dir', type=Path)
@@ -375,6 +416,8 @@ def main():
     parser.add_argument('--wait-fastboot', type=int, metavar='MINUTES',
                         help='wait once for a verified Fastboot device before starting')
     args = parser.parse_args()
+    if args.action == 'verified-tests' and (args.steps or args.from_lab):
+        parser.error('verified-tests uses a fixed queue from a verified lab')
     if args.verify_usb and (args.action != 'run' or args.steps[-1:] != ['lab'] or args.from_lab):
         parser.error('--verify-usb needs a run from Fastboot ending in lab')
     if args.wait_fastboot is not None and (args.action != 'run' or args.from_lab or
@@ -386,6 +429,8 @@ def main():
             print(name, lab.image(name).name, 'OK')
         return 0
     with recorder.recorder_lock(lab.folder / 'queue'):
+        if args.action == 'verified-tests':
+            return 0 if lab.verified_tests() else 1
         if args.action == 'return':
             lab.return_from_lab()
         else:
