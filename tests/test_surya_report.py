@@ -1,0 +1,60 @@
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+from surya_report import read_capture, render, summarize
+
+
+BOOT = (b'SWEET CPU: requested=6 selected=6 (limit=8)\r\n'
+        b'SWEET CPU: 6/6 CPUs initialized, SGI1 verified\r\n'
+        b'SURYA GUI: USB console enabled, disk logging off\r\n'
+        b'SURYA TOUCH: firmware ready, 1080x2400, polling every 10 ms\r\n')
+
+
+class ReportTest(unittest.TestCase):
+    def test_numeric_only(self):
+        private = b'personal-value'
+        log = (BOOT + b'|SpringBoard| 1969-12-31 16:01:00 ' + private + b'\n'
+               b'|bluetoothd| No bluetooth on this device.\n'
+               b'|bluetoothd| bluetooth: Not a valid MAC address (all 00s).\n'
+               b'IOK backboardd: matching <string>IOAcceleratorES</string>\n'
+               b'SURYA USB: heartbeat=1 first_present=0\r\n'
+               b'SURYA USB: heartbeat=2 first_present=1\n')
+        report = summarize(log)
+        self.assertNotIn(private.decode(), json.dumps(report) + render(report))
+        self.assertEqual(report['cpu_sgi1'], [6, 6])
+        self.assertTrue(report['touch_driver_ready'] and report['first_present'])
+        self.assertEqual(report['accelerator_queries'], 1)
+        self.assertTrue(report['bluetooth_address_missing'] and report['epoch_date_seen'])
+        self.assertEqual(report['bluetooth_no_device'], 1)
+        self.assertEqual(report['wifid_lines'], 0)
+        self.assertIsNone(report['glink'])
+
+    def test_0121_and_replay(self):
+        report = summarize(BOOT + b'panic(cpu 1 ...\n|wifid| old\n' + BOOT +
+                           b'SURYA FB: copies=8 missed_vsync=3 empty=0\n'
+                           b'SURYA RADIO WLAN: indices_valid=1 tx_used=16 rx_used=0\r\n'
+                           b'SURYA USB: heartbeat=4 first_present=1\r\n'
+                           b'SURYA USB: heartbeat=5 first_present=')
+        self.assertFalse(report['panic_marker'])
+        self.assertEqual(report['heartbeat'], 4)
+        self.assertEqual(report['wifid_lines'], 0)
+        self.assertEqual(report['frame_counters']['missed_vsync'], 3)
+        self.assertEqual(report['glink']['tx_used'], 16)
+        self.assertTrue(summarize(b'panic(cpu 0 caller ...\n')['panic_marker'])
+        self.assertIsNone(summarize(b'')['first_present'])
+
+    def test_select_current_file_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for name in (None, '../unrelated', 'private.txt'):
+                (folder / 'status.json').write_text(json.dumps({'phase': 'stopped', 'file': name}))
+                with self.assertRaises(ValueError):
+                    read_capture(folder)
+            name = 'surya-20261214-120000-0123456789ab.log'
+            (folder / 'status.json').write_text(json.dumps({'phase': 'stopped', 'file': name}))
+            (folder / name).write_bytes(BOOT)
+            self.assertEqual(read_capture(folder), BOOT)

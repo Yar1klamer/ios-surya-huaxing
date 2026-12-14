@@ -35,6 +35,11 @@ def check_votes(raw, online):
 
 
 def report(raw, expect=None, cpus=None):
+    # A host reconnect can replay the ring. Do not combine a previous
+    # success with a later, incomplete boot or a replayed partial test.
+    starts = list(re.finditer(rb'(?m)^SURYA OSM: online=', raw))
+    if len(starts) > 1:
+        return 'multiple CPU reports, use a single complete capture'
     for line in raw.decode('utf-8', 'replace').splitlines():
         if re.search(r'SURYA (?:OSM|BENCH|CORE|UNIXNU POWER|RADIO)|SGI1 verified', line):
             print(''.join(c for c in line if c.isprintable()))
@@ -70,8 +75,21 @@ def report(raw, expect=None, cpus=None):
     if expect == 'radio':
         if not re.search(rb'SURYA RADIO BT: GENI SE3 protocol=2 fw=\S+ uart=1\b', raw):
             return 'missing Bluetooth UART configuration'
-        if not re.search(rb'SURYA RADIO WLAN: SMEM code=0 GLINK descriptor=[1-9]\d* tx=[1-9]\d* rx=[1-9]\d*', raw):
+        sizes = re.search(rb'SURYA RADIO WLAN: SMEM code=0 GLINK descriptor=32 tx=([1-9]\d{0,6}) rx=([1-9]\d{0,6})\b', raw)
+        if not sizes:
             return 'missing WLAN transport metadata'
+        tx, rx = map(int, sizes.groups())
+        if (tx | rx) & 7 or tx + rx > 0x200000:
+            return 'invalid WLAN FIFO lengths'
+        # Older RAM probes printed sizes only. When the kernel did check
+        # indices, a failed or incomplete sample must not count as success.
+        if b'SURYA RADIO WLAN: indices_valid=' in raw:
+            snapshots = re.findall(rb'(?m)^SURYA RADIO WLAN: indices_valid=1 tx_used=(\d{1,7}) rx_used=(\d{1,7})\r?$', raw)
+            if len(snapshots) != 1 or raw.count(b'SURYA RADIO WLAN: indices_valid=') != 1:
+                return 'invalid GLINK index snapshot'
+            used_tx, used_rx = map(int, snapshots[0])
+            if used_tx >= tx or used_rx >= rx or (used_tx | used_rx) & 7:
+                return 'GLINK data exceeds FIFO capacity or alignment'
         print('UART and GLINK metadata only. HCI and Wi-Fi connectivity remain untested.')
     return None
 

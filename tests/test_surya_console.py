@@ -70,3 +70,10 @@ class BenchConsoleTest(unittest.TestCase):
         self.assertIsNone(self.checked(raw, 'radio'))
         for bad in (raw.replace(b'uart=1', b'uart=0'), raw.replace(b'tx=4096', b'tx=0')):
             self.assertTrue(self.checked(bad, 'radio'))
+        good = raw + b'SURYA RADIO WLAN: indices_valid=1 tx_used=0 rx_used=4088\r\n'
+        self.assertIsNone(self.checked(good, 'radio'))
+        for bad in (good.replace(b'descriptor=32', b'descriptor=16'),
+                    good.replace(b'valid=1', b'valid=0'), good.replace(b'4088', b'4096'),
+                    good.replace(b'4088', b'9'), good.replace(b'tx=4096', b'tx=33'),
+                    good + b'SURYA OSM: online=8 mode=1 bench=1\n'):
+            self.assertTrue(self.checked(bad, 'radio'))

@@ -34,6 +34,12 @@ effective clock rate. A successful GPU marker would prove command submission
 to a private scratch page. Rendering still needs a graphics driver. See
 [WCN3990](SURYA-RADIO.md) for the limits of the radio test.
 
+For patch 0121 check the 32-byte GLINK descriptor, FIFO sizes and the
+aligned tail/head snapshot. The checker rejects an invalid index report
+or a capture containing multiple CPU reports. A single valid snapshot
+does not establish that the modem is running. Stop a background GUI
+recorder before opening this same COM port with the bench utility.
+
 Patch 0117 applies the [board kernel's FSR_FAULT mask](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/surya-q-oss/drivers/iommu/arm-smmu-regs.h#L222-L235).
 The older 0115 GPU diagnostic may stop at step 8 on a raw CB_FSR of 0x400.
 Preserve the raw status, CP interrupt, hardware fault and scratch lines.
