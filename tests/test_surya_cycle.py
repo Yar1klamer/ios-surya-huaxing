@@ -80,6 +80,16 @@ class CycleTests(unittest.TestCase):
         self.assertTrue(cycle.evaluate('probe1', PROBE.replace(PSHOLD, b'')))
         self.assertTrue(cycle.evaluate('lab', LAB.replace(PSHOLD, b'')))
 
+    def test_batch_capable_image_cannot_pass_on_old_marker(self):
+        old = PROBE.replace(b'online=1', b'online=6') + (
+            b'SURYA CORE: scratch readback=0x6180cafe expected=0x6180cafe\n'
+            b'SURYA CORE: completion=3 stop=0 faults=0/0/0/0\n'
+            b'SURYA BENCH: GPU diagnostic returned\n')
+        self.assertIsNone(cycle.evaluate('gpu', old))
+        self.assertTrue(cycle.evaluate('gpu', old, require_batch=True))
+        self.assertTrue(cycle.evaluate('gpu', old + b'SURYA CORE: batch matches=8/8\n',
+                                       require_batch=True))
+
     def test_waits_for_matching_device_twice_with_idle_recorder(self):
         lab = cycle.Lab(self.manifest, self.folder)
         states = [dict(phase=p) for p in ['recording', 'waiting', 'waiting', 'disconnected', 'waiting']]

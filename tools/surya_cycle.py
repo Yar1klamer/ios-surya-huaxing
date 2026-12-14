@@ -99,7 +99,7 @@ def inspect_image(name, image, digest):
         raise ValueError('profile needs 0123 PS_HOLD restart')
 
 
-def evaluate(name, raw):
+def evaluate(name, raw, *, require_batch=False):
     _, cpus, kind = PROFILES[name]
     r = summarize(raw)
     if r['restart_error']:
@@ -107,6 +107,8 @@ def evaluate(name, raw):
     if name != 'stable' and not r['pshold_mapped']:
         return 'missing PS_HOLD marker'
     if kind:
+        if kind == 'gpu' and require_batch and r['gpu_batch_matches'] != 8:
+            return 'missing complete 0124 GPU batch'
         with redirect_stdout(io.StringIO()):
             failure = bench_report(raw, kind, cpus)
         if not failure and b'SURYA LAB: PON and IMEM mapped' not in raw:
@@ -144,6 +146,7 @@ class Lab:
         self.tool = shutil.which('fastboot')
         self.events = self.folder / 'lab-history.jsonl'
         self.session = None
+        self.gpu_batch = False
 
     def event(self, name, phase, **fields):
         record = dict(time=recorder.now(), profile=name, phase=phase, **fields)
@@ -165,7 +168,10 @@ class Lab:
         path = self.root / spec['file']
         if path.resolve().parent != self.root or path.suffix != '.img' or path.is_symlink():
             raise ValueError('invalid lab image path')
-        inspect_image(name, path.read_bytes(), spec['sha256'])
+        image = path.read_bytes()
+        inspect_image(name, image, spec['sha256'])
+        if name == 'gpu':
+            self.gpu_batch = b'SURYA CORE: batch matches=' in image
         return path
 
     def fastboot(self, *args, timeout=10):
@@ -308,7 +314,7 @@ class Lab:
             self.fastboot('-s', serial, 'boot', str(path), timeout=90)
             self.event(name, 'accepted')
             raw, returned = self.capture(name, before)
-            failure = evaluate(name, raw)
+            failure = evaluate(name, raw, require_batch=self.gpu_batch)
             if returned == (name in ('lab', 'stable')):
                 failure = 'unexpected terminal mode'
             self.event(name, 'failed' if failure else 'passed', reason=failure,

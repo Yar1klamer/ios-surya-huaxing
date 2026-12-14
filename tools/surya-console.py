@@ -66,6 +66,20 @@ def report(raw, expect=None, cpus=None):
             return 'missing SMP acknowledgment'
         return check_votes(raw, online)
     if expect == 'gpu':
+        # Older captures have only the original single scratch marker.
+        # A partial or contradictory 0124 capture must never pass as 0123.
+        if b'SURYA CORE: SQE startup' in raw or b'SURYA CORE: batch' in raw:
+            zero = rb'(?:0|0x0)'
+            startup = (rb'(?m)^SURYA CORE: SQE startup irq=' + zero + rb' hw=' + zero +
+                       rb' cb=' + zero + rb' global=' + zero + rb' rptr=0 wptr=0 batch=1\r?$')
+            if raw.count(b'SURYA CORE: SQE startup') != 1 or not re.search(startup, raw):
+                return 'invalid SQE startup or ring state'
+            if (raw.count(b'SURYA CORE: batch') != 1 or
+                    not re.search(rb'(?m)^SURYA CORE: batch matches=8/8\r?$', raw)):
+                return 'incomplete GPU batch readback'
+            phases = re.findall(rb'(?m)^SURYA CORE: phase (\d+) rptr=(\d+) target=(\d+) retired=(\d+)\r?$', raw)
+            if phases != [(str(i).encode(), v, v, b'1') for i, v in enumerate((b'9', b'11', b'15', b'47'))]:
+                return 'GPU did not retire the four expected ring segments'
         if b'SURYA BENCH: GPU diagnostic returned' not in raw:
             return 'GPU worker did not finish'
         if b'SURYA CORE: scratch readback=0x6180cafe expected=0x6180cafe' not in raw:

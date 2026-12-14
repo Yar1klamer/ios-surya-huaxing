@@ -45,6 +45,8 @@ def summarize(data):
     uart = re.search(rb'(?m)^SURYA RADIO BT: GENI SE3 protocol=(\d{1,3}) fw=\S+ uart=([01])', data)
     gpu = re.search(rb'(?m)^SURYA CORE: completion=(\d{1,3}) stop=(-?\d{1,10}) '
                     rb'faults=((?:0x[a-fA-F0-9]{1,8}|0)(?:/(?:0x[a-fA-F0-9]{1,8}|0)){3})\r?$', data)
+    batch = re.search(rb'(?m)^SURYA CORE: batch matches=([0-8])/8\r?$', data)
+    sqe = re.search(rb'(?m)^SURYA CORE: SQE startup irq=(0x[a-fA-F0-9]{1,8}|0) ', data)
     return {
         'gui_usb_banner': bool(banners),
         'cpu_sgi1': [int(cpus[1]), int(cpus[2])] if cpus else None,
@@ -67,6 +69,8 @@ def summarize(data):
         'gpu_result': {'completion': int(gpu[1]), 'stop': int(gpu[2]),
                        'faults': any(int(x, 16) for x in gpu[3].split(b'/'))} if gpu else None,
         'gpu_scratch': b'SURYA CORE: scratch readback=0x6180cafe expected=0x6180cafe' in data,
+        'gpu_sqe_irq': int(sqe[1], 16) if sqe else None,
+        'gpu_batch_matches': int(batch[1]) if batch else None,
         'gpu_returned': b'SURYA BENCH: GPU diagnostic returned' in data,
         'accelerator_queries': len(re.findall(rb'(?m)^IOK backboardd: matching [^\n]{0,400}>IOAcceleratorES<', data)),
         'bluetooth_no_device': data.count(b'|bluetoothd| No bluetooth on this device.'),
@@ -125,12 +129,21 @@ def render(r):
         lines.append('Нет подтверждения тактирования UART Bluetooth')
     if r['bluetooth_uart'] is not None:
         lines.append('GENI SE3 в режиме UART для Bluetooth  ' + flag(r['bluetooth_uart']))
+    if r['gpu_sqe_irq'] is not None:
+        lines.append('Состояние прерываний перед первой командой Adreno  ' + hex(r['gpu_sqe_irq']))
+    if r['gpu_batch_matches'] is not None:
+        lines.append('Проверено записей Adreno  ' + str(r['gpu_batch_matches']) + ' из 8')
     if r['gpu_result'] or r['gpu_returned'] or r['gpu_scratch']:
         lines.append('GPU вернул тестовое значение  ' + flag(r['gpu_scratch']))
         lines.append('Поток тестирования GPU завершился  ' + flag(r['gpu_returned']))
         if r['gpu_result']:
             lines.append('Результат GPU  {completion}, остановка {stop}'.format(**r['gpu_result']))
             lines.append('Есть ошибки в регистрах GPU  ' + flag(r['gpu_result']['faults']))
+            stops = {14: 'Проблема запуска SQE до первой команды',
+                     15: 'Серия команд GPU не завершилась',
+                     16: 'Содержимое тестовой страницы не совпало'}
+            if r['gpu_result']['stop'] in stops:
+                lines.append(stops[r['gpu_result']['stop']])
     if r['cpu_votes_khz']:
         for key, values in r['cpu_votes_khz'].items():
             lines.append('Запросы частот ' + key + ' в кГц  ' + ', '.join(map(str, values)))

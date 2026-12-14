@@ -77,3 +77,16 @@ class BenchConsoleTest(unittest.TestCase):
                     good.replace(b'4088', b'9'), good.replace(b'tx=4096', b'tx=33'),
                     good + b'SURYA OSM: online=8 mode=1 bench=1\n'):
             self.assertTrue(self.checked(bad, 'radio'))
+
+    def test_sqe_fault_and_partial_batch_do_not_pass(self):
+        boot = b'SURYA CORE: SQE startup irq=0 hw=0 cb=0 global=0 rptr=0 wptr=0 batch=1\n'
+        phases = b''.join(b'SURYA CORE: phase %d rptr=%d target=%d retired=1\n' % (i, end, end)
+                          for i, end in enumerate((9, 11, 15, 47)))
+        batch = b'SURYA CORE: batch matches=8/8\n'
+        good = (boot + phases + b'SURYA CORE: scratch readback=0x6180cafe expected=0x6180cafe\n' +
+                batch + b'SURYA CORE: completion=3 stop=0 faults=0/0/0/0\nSURYA BENCH: GPU diagnostic returned\n')
+        self.assertIsNone(self.checked(good, 'gpu'))
+        for bad in (good.replace(boot, b''), good.replace(batch, b''), good + batch,
+                    good.replace(b'irq=0', b'irq=0x80'), good.replace(b'8/8', b'7/8'),
+                    good.replace(b'rptr=47', b'rptr=15'), good.replace(b'batch=1', b'batch=0')):
+            self.assertTrue(self.checked(bad, 'gpu'))

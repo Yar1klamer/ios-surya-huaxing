@@ -90,3 +90,12 @@ class ReportTest(unittest.TestCase):
         state = summarize(data.replace(b'0x0/', b'0x12/'))
         self.assertTrue(state['gpu_result']['faults'])
         self.assertNotIn('0x12', render(state))
+
+    def test_sqe_startup_and_short_readback(self):
+        state = summarize(b'SURYA CORE: SQE startup irq=0x80 hw=0 cb=0 global=0 rptr=0 wptr=0 batch=1\n'
+                          b'SURYA CORE: completion=1 stop=14 faults=0x80/0/0/0\n')
+        self.assertEqual(state['gpu_sqe_irq'], 128)
+        self.assertEqual(state['gpu_result']['stop'], 14)
+        self.assertIsNone(state['gpu_batch_matches'])
+        self.assertIn('0x80', render(state))
+        self.assertIn('7 из 8', render(summarize(b'SURYA CORE: batch matches=7/8\r\n')))

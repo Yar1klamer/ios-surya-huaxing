@@ -2,16 +2,26 @@
 
 The RAM profiles use the test-init root, omit UFS and keep root writes off.
 Only the separate CPU bench asks for higher clock votes. GPU and radio
-tests keep the CPU vote registers unchanged. The kernel requests a warm
-reset 40 seconds after the RAM test marker. A hang before that point can
+tests keep the CPU vote registers unchanged. The kernel requests Fastboot
+40 seconds after the RAM test marker. On this unit 0122 returned from
+PSCI without a reset. From 0123 the test uses PS_HOLD after PON and IMEM
+verification. Require a real USB transition to Fastboot. A hang can
 prevent a reset. A Fastboot transfer alone gives no boot result.
 
 | Image profile | CPUs to try | Console check | What to look for |
 |---|---|---|---|
 | cpu-probe | 1, then 6 | probe | CPU count, SGI1 on SMP, current LUT and votes |
 | cpu-bench | 8 | cpu | A55 and A76 votes, readback and counter progress |
-| gpu-bench | 6 | gpu | Completed worker, scratch marker and zero fault bits |
+| gpu-bench | 6 | gpu | Fault-free scratch marker, then 8/8 matches from 0124 |
 | radio-bench | 6 | radio | GENI SE3 UART protocol and nonempty GLINK metadata |
+
+On 0124 the GPU test checks an idle ring and clean IRQ, hardware and
+IOMMU state before the first doorbell. Stop 14 indicates failure there.
+After the original marker the worker submits eight memory writes in one
+batch. The four ring targets are 9, 11, 15 and 47. Stop 15 identifies a
+batch execution failure and 16 indicates a short readback. An older image
+can still be evaluated against the original test. Passing the new test
+demonstrates command processor writes only. It cannot establish Metal support.
 
 The private bundle needs shim-Image, stock.dtb, mkbootimg/mkbootimg.py,
 test-init and a RAM tree for each requested CPU count. Generate each tree
