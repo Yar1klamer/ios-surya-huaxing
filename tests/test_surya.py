@@ -157,6 +157,25 @@ class SuryaTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 surya.validate_payload(blob.replace(old, new))
 
+    def test_passive_observation_profile(self):
+        blob = payload(apple=True)
+        cmd = surya.APPLE_OBSERVE_CMDLINE.encode()
+        self.assertLess(len(cmd), mkpayload.BOOT_LINE_LENGTH)
+        blob[mkpayload.CMDLINE:mkpayload.SEG_TABLE] = cmd.ljust(mkpayload.BOOT_LINE_LENGTH, b'\0')
+        off = mkpayload.SEG_TABLE + 64
+        blob[off:off + len(surya.USB_GUI_MARKER)] = surya.USB_GUI_MARKER
+        with self.assertRaisesRegex(ValueError, '0121'):
+            surya.validate_payload(blob, target='phone')
+        off += len(surya.USB_GUI_MARKER)
+        blob[off:off + len(surya.OBSERVE_MARKER)] = surya.OBSERVE_MARKER
+        self.assertEqual(surya.validate_payload(blob, target='phone')['stage'], 'apple-root')
+        self.assertNotIn(b'suryabench', cmd)
+        self.assertIn(b'suryaosm=1', cmd)
+        for old, new in ((b'suryaosm=1', b'suryaosm=2'), (b'sweetlog=0', b'sweetlog=1'),
+                         (b'suryaobserve=1', b'suryaobserve=0')):
+            with self.assertRaises(ValueError):
+                surya.validate_payload(blob.replace(old, new))
+
     def test_touch_diagnostic_enables_only_touch_and_visible_console(self):
         b = payload(apple=True)
         cmd = surya.APPLE_TOUCH_CMDLINE.encode()

@@ -48,10 +48,12 @@ class RadioTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('cc'), 'host C compiler required')
     def test_smem_bounds(self):
-        patch = ROOT / 'xnu/patches/0115-surya-wcn3990-transport-probe.patch'
-        part = patch.read_text().split('+++ b/bsd/dev/surya_radio.h\n')[1].split('diff --git')[0]
-        header = '\n'.join(line[1:] for line in part.splitlines() if line.startswith('+'))
+        patches = [p for p in sorted((ROOT / 'xnu/patches').glob('*.patch'))
+                   if b'+++ b/bsd/dev/surya_radio.h' in p.read_bytes()]
         with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(['git', 'apply', '--include=bsd/dev/surya_radio.h', *patches],
+                           cwd=tmp, check=True)
+            header = (Path(tmp) / 'bsd/dev/surya_radio.h').read_text(encoding='utf-8')
             src = Path(tmp) / 'smem.c'
             exe = Path(tmp) / 'smem.exe'
             src.write_text(header + r'''
@@ -67,6 +69,17 @@ int main(void) {
     h[0] = 0x54525024; h[1] = toc[11]; h[2] = 256; h[3] = 64; h[4] = 256;
     h[8] = (478u << 16) | 0xa5a5; h[9] = 16;
     assert(!sr_inspect(mem, &r) && r.descriptor == 16 && !r.tx);
+    h[9] = 32; h[3] = 240;
+    h[12] = 56; h[13] = 8; h[14] = 0; h[15] = 48;
+    h[20] = (479u << 16) | 0xa5a5; h[21] = 64;
+    h[40] = (480u << 16) | 0xa5a5; h[41] = 64;
+    assert(!sr_inspect(mem, &r) && r.ring_valid && r.tx_used == 16 && r.rx_used == 48);
+    h[15] = 64;
+    assert(!sr_inspect(mem, &r) && !r.ring_valid && !r.tx_used && !r.rx_used);
+    h[15] = 1;
+    assert(!sr_inspect(mem, &r) && !r.ring_valid);
+    h[40] = h[20];
+    assert(sr_inspect(mem, &r) == 10 && !r.descriptor);
     h[9] = 0xfffffffc;
     assert(sr_inspect(mem, &r) == 8 && !r.descriptor);
     h[3] = 260;

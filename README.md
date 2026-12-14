@@ -14,13 +14,14 @@ The boot partition still holds Android, which expects F2FS on this unit.
 The installed HFSX volume needs another temporary GUI boot after a restart.
 Avoid Android system boot, factory reset and data formatting on this layout.
 
-The experimental [USB console and local recorder](docs/SURYA-USB-LOG.md)
-require a separate `gui-usb` boot with patch 0118. The verified 0115 GUI
-has USB disabled. Keep its known-working image for recovery via Fastboot.
+On the physical Huaxing POCO, [USB logging](docs/SURYA-USB-LOG.md) with
+`gui-usb` and kernel 0118 captured SpringBoard, framebuffer swaps, touch
+firmware initialization and repeated heartbeats. Keep the 0115 GUI as
+a fallback for Fastboot. Its USB console is disabled.
 
 | Area | Evidence | Open work on Huaxing |
 |---|---|---|
-| CPU | Kernels 0115 and 0118 booted [eight emulated CPUs via PSCI](docs/SURYA-QEMU.md) and reached the RAM disk PID 1 | Verify CPU acknowledgments and OSM votes on the handset |
+| CPU | Huaxing 0118 initialized all six requested CPUs with SGI1 verified. [QEMU](docs/SURYA-QEMU.md) reached PID 1 with eight CPUs | Verify cluster frequencies and test eight physical cores separately |
 | Adreno 618 | [Command and memory model](tests/test_surya_submission.py) checks submission and stop conditions | Check the GPU marker on hardware. Graphics still use the CPU. Metal acceleration remains unavailable |
 | Wi-Fi | [WLFW message tests](docs/SURYA-RADIO.md) through board identification | Modem, QRTR, memory setup, network driver and association |
 | Bluetooth | Recovery returned the WCN3990 ROM version. The host verified firmware framing | XNU power, UART, firmware transfer and pairing |
