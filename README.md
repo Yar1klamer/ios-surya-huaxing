@@ -20,7 +20,7 @@ has USB disabled. Keep its known-working image for recovery via Fastboot.
 
 | Area | Evidence | Open work on Huaxing |
 |---|---|---|
-| CPU | Kernel 0115 booted [eight emulated CPUs via PSCI](docs/SURYA-QEMU.md) and reached the RAM disk PID 1 | Verify CPU acknowledgments and OSM votes on the handset |
+| CPU | Kernels 0115 and 0118 booted [eight emulated CPUs via PSCI](docs/SURYA-QEMU.md) and reached the RAM disk PID 1 | Verify CPU acknowledgments and OSM votes on the handset |
 | Adreno 618 | [Command and memory model](tests/test_surya_submission.py) checks submission and stop conditions | Check the GPU marker on hardware. Graphics still use the CPU. Metal acceleration remains unavailable |
 | Wi-Fi | [WLFW message tests](docs/SURYA-RADIO.md) through board identification | Modem, QRTR, memory setup, network driver and association |
 | Bluetooth | Recovery returned the WCN3990 ROM version. The host verified firmware framing | XNU power, UART, firmware transfer and pairing |
