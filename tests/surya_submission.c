@@ -35,7 +35,24 @@ static uint32_t buffer[0x20000 / 4], guard[16384 / 4];
 static uint64_t tables[16384 / 8];
 static unsigned allocated, submits, starts, stops;
 static enum { NORMAL, STALL, FAULT, DROP_WRITE, STRAY_WRITE, OCCUPIED, BAD_BASE, BUSY,
-              PRE_FAULT, CP_ERROR, FINAL_FAULT } test;
+              PRE_FAULT, CP_ERROR, FINAL_FAULT, START_IRQ, START_HW, START_CB, START_GLOBAL,
+              OLD_RPTR, OLD_WPTR, SHORT_BATCH, BATCH_FAULT, BATCH_STALL } test;
+static int ram, writable, user_root;
+
+static int
+PE_parse_boot_argn(const char *name, void *dest, int len)
+{
+	if (!strcmp(name, "rd")) {
+		assert(len >= 9);
+		strcpy(dest, user_root ? "ufsroot0" : "md0");
+		return 1;
+	}
+	assert(len == sizeof(int));
+	if (!strcmp(name, "suryabench")) *(int *)dest = ram;
+	else if (!strcmp(name, "ufsrw")) *(int *)dest = writable;
+	else return 0;
+	return 1;
+}
 
 static int
 allocate(vm_offset_t *p, size_t bytes)
@@ -137,6 +154,12 @@ core_wr(vm_offset_t base, uint32_t offset, uint32_t value)
 	if (offset == CP_SQE_CNTL) {
 		if (value) {
 			++starts;
+			if (test == START_IRQ) regs[CP_INTERRUPT_STATUS/4] = 0x80;
+			if (test == START_HW) regs[CP_HW_FAULT/4] = 1;
+			if (test == START_CB) smmu[0x8058/4] |= 8;
+			if (test == START_GLOBAL) smmu[0x48/4] = 1;
+			if (test == OLD_RPTR) regs[CP_RB_RPTR/4] = 9;
+			if (test == OLD_WPTR) regs[CP_RB_WPTR/4] = 9;
 			assert((smmu[0x8000 / 4] & 1) && smmu[0x800 / 4] == 0x80000000u);
 			assert(!smmu[0xc00 / 4] && smmu[0xc04 / 4] == 0x200ff);
 			assert(!memcmp(buffer, firmware + 1, sizeof(firmware) - 4));
@@ -153,13 +176,13 @@ core_wr(vm_offset_t base, uint32_t offset, uint32_t value)
 		} else ++stops;
 	}
 	if (offset != CP_RB_WPTR) return;
-	assert(starts == 1 && !stops && submits < 3);
-	const unsigned ends[] = {9, 11, 15}, op[] = {0x48, 0x66, 0x3d};
+	assert(starts == 1 && !stops && submits < 4);
+	const unsigned ends[] = {9, 11, 15, 47}, op[] = {0x48, 0x66, 0x3d, 0x3d};
 	unsigned start = regs[CP_RB_RPTR / 4];
 	uint32_t *p = buffer + 0x8000 / 4 + start;
 	assert(value == ends[submits] && (p[0] >> 28) == 7);
 	assert(((p[0] >> 16) & 0x7f) == op[submits]);
-	assert((p[0] & 0x7fff) == value - start - 1);
+	assert((p[0] & 0x7fff) == (submits == 3 ? 3 : value - start - 1));
 	assert(parity(p[0] & 0xffff) && parity((p[0] >> 16) & 0xff));
 	if (submits == 0) assert(p[1] == 0x2f && p[2] == 3 && p[3] == 0x20000000);
 	if (submits == 1) assert(p[1] == 0);
@@ -168,8 +191,20 @@ core_wr(vm_offset_t base, uint32_t offset, uint32_t value)
 		if (test != DROP_WRITE) buffer[0x10040 / 4] = p[3];
 		if (test == STRAY_WRITE) guard[37] ^= 1;
 	}
+	if (submits == 3) {
+		assert(ram && !writable && !user_root && start == 15);
+		assert(buffer[0x10040/4] == 0x6180cafe);
+		for (unsigned i = 0; i < 8; ++i, p += 4) {
+			assert((p[0] >> 28) == 7 && (p[0] & 0x7fff) == 3);
+			assert(((p[0] >> 16) & 127) == 0x3d);
+			assert(parity(p[0] & 0xffff) && parity((p[0] >> 16) & 0xff));
+			assert(p[1] == 0x10010200 + i*64 && !p[2] && p[3] == 0x618b0001 + i);
+			if (test != SHORT_BATCH || i != 4) buffer[(0x10200 + i*64)/4] = p[3];
+		}
+		if (test == BATCH_FAULT) smmu[0x8058/4] |= 2;
+	}
 	++submits;
-	if (test == STALL) return;
+	if (test == STALL || (test == BATCH_STALL && submits == 4)) return;
 	if (test == FAULT && submits == 2) smmu[0x8058 / 4] |= 0x40000002u;
 	if (test == CP_ERROR && submits == 1) regs[CP_INTERRUPT_STATUS / 4] = 0x80;
 	if (test == FINAL_FAULT && submits == 3) smmu[0x8058 / 4] |= 8;
@@ -194,7 +229,7 @@ exercise(unsigned stage, int stop, unsigned commands)
 	struct surya_gpu_core_report r = {0};
 	surya_gpu_core_run((uintptr_t)regs, stage, &u, &r);
 	if (r.s2_stop != stop) fprintf(stderr, "expected stop %d, got %d code %d\n", stop, r.s2_stop, r.s2_code);
-	assert(r.s2_stop == stop && submits == commands && starts == !!commands && stops == starts);
+	assert(r.s2_stop == stop && submits == commands && starts == (commands || stop == 14) && stops == starts);
 	if (!stop) assert(r.done == stage);
 	else assert(r.done < stage);
 	if (test == OCCUPIED) assert(smmu[0x800 / 4] == 0x80000001u);
@@ -217,6 +252,20 @@ main(void)
 	test = PRE_FAULT; exercise(3, 8, 0);
 	test = CP_ERROR; exercise(3, 9, 1);
 	test = FINAL_FAULT; exercise(3, 11, 3);
+	ram = 1;
+	test = NORMAL; exercise(2, 0, 2); exercise(3, 0, 4);
+	writable = 1; exercise(3, 0, 3); writable = 0;
+	user_root = 1; exercise(3, 0, 3); user_root = 0;
+	test = START_IRQ; exercise(3, 14, 0);
+	test = START_HW; exercise(3, 14, 0);
+	test = START_CB; exercise(3, 14, 0);
+	test = START_GLOBAL; exercise(3, 14, 0);
+	test = OLD_RPTR; exercise(3, 14, 0);
+	test = OLD_WPTR; exercise(3, 14, 0);
+	test = DROP_WRITE; exercise(3, 12, 3);
+	test = SHORT_BATCH; exercise(3, 16, 4);
+	test = BATCH_FAULT; exercise(3, 15, 4);
+	test = BATCH_STALL; exercise(3, 15, 4);
 	puts("PASS");
 	return 0;
 }

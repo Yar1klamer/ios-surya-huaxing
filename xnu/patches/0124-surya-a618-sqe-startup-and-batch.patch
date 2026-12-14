@@ -1,0 +1,129 @@
+diff --git a/bsd/dev/surya_gpu_core.c b/bsd/dev/surya_gpu_core.c
+index e8ece2b..34140e8 100644
+--- a/bsd/dev/surya_gpu_core.c
++++ b/bsd/dev/surya_gpu_core.c
+@@ -18,6 +18,7 @@
+ #include <vm/pmap.h>
+ #include <vm/vm_kern.h>
+ #include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
+ #include "surya_gpu_dt.h"
+ #include "surya_unixnu_smmu.h"
+ #include "surya_gpu_core.h"
+@@ -175,6 +176,23 @@ stage1(vm_offset_t gpu, struct surya_gpu_core_report *r)
+  * values for the report. 0x40000402 is still a stalled translation fault. */
+ #define G3_CB_FSR_FAULT UINT32_C(0xc00001fe)
+ 
++/* Each RAM-only target occupies a separate CPU cache line of the private
++ * scratch page. Do not touch the CP's shadow pointer or the first marker. */
++#define G3_BATCH_COUNT 8u
++#define G3_BATCH_BASE  0x200u
++#define G3_BATCH_TAG   0x618b0001u
++_Static_assert(G3_BATCH_BASE + G3_BATCH_COUNT * 64 <= 4096, "scratch overflow");
++
++static bool
++g3_batch_requested(void)
++{
++	int bench = 0, rw = 1;
++	char root[32] = {0};
++	return PE_parse_boot_argn("suryabench", &bench, sizeof(bench)) && bench == 1 &&
++	    PE_parse_boot_argn("ufsrw", &rw, sizeof(rw)) && !rw &&
++	    PE_parse_boot_argn("rd", root, sizeof(root)) && !strcmp(root, "md0");
++}
++
+ static uint32_t
+ pm4_parity(uint32_t v)
+ {
+@@ -281,6 +299,17 @@ stage2(vm_offset_t gpu, const struct surya_unixnu_smmu_report *u, struct surya_g
+ 		ring[n++] = (uint32_t)(dest >> 32);
+ 		ring[n++] = marker;
+ 	}
++	const unsigned first_end = n;
++	bool batch = r->stage == 3 && g3_batch_requested();
++	if (batch) {
++		for (unsigned i = 0; i < G3_BATCH_COUNT; ++i) {
++			uint64_t slot = G3_IOVA + G3_SCRATCH_OFF + G3_BATCH_BASE + i * 64;
++			ring[n++] = pkt7(0x3d, 3);
++			ring[n++] = (uint32_t)slot;
++			ring[n++] = (uint32_t)(slot >> 32);
++			ring[n++] = G3_BATCH_TAG + i;
++		}
++	}
+ 	/* the fourth member is the explicit budget of 4 KiB leaf pages to map (not table pages): the whole buffer */
+ 	/*
+ 	 * The 0105 run: the CP started and the SMMU context took a translation fault at address 0 (FSR 0x40000402, FAR 0), which
+@@ -391,10 +420,21 @@ stage2(vm_offset_t gpu, const struct surya_unixnu_smmu_report *u, struct surya_g
+ 		r->s2_stop = 8;
+ 		return;
+ 	}
+-	const unsigned ends[] = { init_end, mode_end, n };
+-	const unsigned phases = r->stage == 3 ? 3 : 2;
++	const unsigned ends[] = { init_end, mode_end, first_end, n };
++	const unsigned phases = batch ? 4 : r->stage == 3 ? 3 : 2;
+ 	core_wr(gpu, CP_SQE_CNTL, 1);
+-	for (unsigned phase = 0; phase < phases; phase++) {
++	/* Distinguish an SQE startup fault from a failure of CP_ME_INIT.
++	 * Never ring the first doorbell on stale pointers or a newly raised fault. */
++	delay(100);
++	uint32_t boot_irq = core_rd(gpu, CP_INTERRUPT_STATUS);
++	uint32_t boot_hw = core_rd(gpu, CP_HW_FAULT);
++	uint32_t boot_rd = core_rd(gpu, CP_RB_RPTR), boot_wr = core_rd(gpu, CP_RB_WPTR);
++	uint32_t boot_cb = smmu_r(smmu, u->cb_offset + 0x58) & G3_CB_FSR_FAULT;
++	uint32_t boot_global = smmu_r(smmu, 0x48);
++	printf("SURYA CORE: SQE startup irq=%#x hw=%#x cb=%#x global=%#x rptr=%u wptr=%u batch=%u\n",
++	    boot_irq, boot_hw, boot_cb, boot_global, boot_rd, boot_wr, (unsigned)batch);
++	if (boot_irq || boot_hw || boot_rd || boot_wr || boot_cb || boot_global) r->s2_stop = 14;
++	for (unsigned phase = 0; !r->s2_stop && phase < phases; phase++) {
+ 		unsigned end = ends[phase];
+ 		core_wr(gpu, CP_RB_WPTR, end);
+ 		bool retired = false;
+@@ -410,22 +450,37 @@ stage2(vm_offset_t gpu, const struct surya_unixnu_smmu_report *u, struct surya_g
+ 		}
+ 		printf("SURYA CORE: phase %u rptr=%u target=%u retired=%u\n", phase, r->rptr, end, (unsigned)retired);
+ 		if (!retired) {
+-			r->s2_stop = 9 + phase;
++			r->s2_stop = phase == 3 ? 15 : 9 + phase;
+ 			break;
+ 		}
+ 		if (phase == 1) r->done = 2;
+-	}
+-	if (!r->s2_stop && r->stage == 3) {
+-		uintptr_t addr = buf + G3_SCRATCH_OFF + 64;
+-		uint32_t value = 0;
+-		for (unsigned i = 0; i < 1000; i++) {
+-			__asm__ volatile("dc civac, %0; dsb sy" : : "r"(addr) : "memory");
+-			value = *(volatile uint32_t *)addr;
+-			if (value == marker) break;
+-			delay(10);
++		if (phase == 2) {
++			uintptr_t addr = buf + G3_SCRATCH_OFF + 64;
++			uint32_t value = 0;
++			for (unsigned i = 0; i < 1000; i++) {
++				__asm__ volatile("dc civac, %0; dsb sy" : : "r"(addr) : "memory");
++				value = *(volatile uint32_t *)addr;
++				if (value == marker) break;
++				delay(10);
++			}
++			printf("SURYA CORE: scratch readback=%#x expected=%#x\n", value, marker);
++			if (value != marker) r->s2_stop = 12;
++		}
++		if (phase == 3) {
++			unsigned matched = 0;
++			for (unsigned retry = 0; retry < 1000; ++retry) {
++				matched = 0;
++				for (unsigned i = 0; i < G3_BATCH_COUNT; ++i) {
++					uintptr_t addr = buf + G3_SCRATCH_OFF + G3_BATCH_BASE + i * 64;
++					__asm__ volatile("dc civac, %0; dsb sy" : : "r"(addr) : "memory");
++					if (*(volatile uint32_t *)addr == G3_BATCH_TAG + i) ++matched;
++				}
++				if (matched == G3_BATCH_COUNT) break;
++				delay(10);
++			}
++			printf("SURYA CORE: batch matches=%u/%u\n", matched, G3_BATCH_COUNT);
++			if (matched != G3_BATCH_COUNT) r->s2_stop = 16;
+ 		}
+-		printf("SURYA CORE: scratch readback=%#x expected=%#x\n", value, marker);
+-		if (value != marker) r->s2_stop = 12;
+ 	}
+ 	r->wptr = core_rd(gpu, CP_RB_WPTR);
+ 	r->status_cp = core_rd(gpu, RBBM_STATUS);
